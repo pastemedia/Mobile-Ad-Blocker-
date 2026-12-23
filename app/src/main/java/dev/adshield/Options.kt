@@ -6,6 +6,7 @@ import java.io.File
 import org.json.JSONArray
 import org.json.JSONObject
 
+val webAds = booleanPreferencesKey("webAds")
 val profile = stringPreferencesKey("profile")
 val threats = booleanPreferencesKey("threats")
 val game = booleanPreferencesKey("game")
@@ -34,6 +35,7 @@ fun backup(p: Preferences): String =
     JSONObject()
         .apply {
             put("adshield", 2)
+            put(webAds.name, p[webAds] ?: true)
             switches.forEach { put(it.name, p[it] ?: (it == updates || it == checkApk)) }
             collections.forEach { put(it.name, JSONArray(p[it].orEmpty().sorted())) }
             put(profile.name, p[profile] ?: "Balanced")
@@ -46,6 +48,7 @@ fun backup(p: Preferences): String =
 fun restore(json: String, p: MutablePreferences) {
     val o = JSONObject(json)
     require(o.get("adshield") == 2)
+    p[webAds] = if (o.has(webAds.name)) o.get(webAds.name) as Boolean else true
     switches.forEach { p[it] = o.get(it.name) as Boolean }
     for (key in collections) {
         val a = o.getJSONArray(key.name)
@@ -74,7 +77,25 @@ fun restore(json: String, p: MutablePreferences) {
 
 val lists = mapOf("light" to "light", "normal" to "multi", "pro" to "pro", "threat" to "tif.mini")
 
-fun Context.loadLists(selected: List<String>): Set<String> {
+fun Preferences.blockRules() =
+    this[denied].orEmpty() + if (this[webAds] != false) webHosts else emptySet()
+
+private var lastLists: Pair<Long, List<String>>? = null
+private var cached = java.lang.ref.WeakReference<Set<String>>(null)
+
+@Synchronized
+fun Context.cachedLists(key: Pair<Long, List<String>>): Set<String> {
+    if (key == lastLists)
+        cached.get()?.let {
+            return it
+        }
+    return loadLists(key.second).also {
+        lastLists = key
+        cached = java.lang.ref.WeakReference(it)
+    }
+}
+
+private fun Context.loadLists(selected: List<String>): Set<String> {
     val merged = HashSet<String>()
     for (name in selected) {
         val f = File(filesDir, "$name.txt")

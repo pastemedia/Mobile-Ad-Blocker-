@@ -16,6 +16,16 @@ class Filter(
     val allow: Set<String> = emptySet(),
     val deny: Set<String> = emptySet(),
 ) {
+    fun allowedHost(host: String): Boolean {
+        var part = host.lowercase().removeSuffix(".")
+        while (true) {
+            if (part in allow) return true
+            val i = part.indexOf('.')
+            if (i < 0) return false
+            part = part.substring(i + 1)
+        }
+    }
+
     fun blocked(name: String): Boolean {
         var part = name.lowercase().removeSuffix(".")
         var hit = false

@@ -1,12 +1,20 @@
-# AdShield 2.0 for Android
+# AdShield 2.1 for Android
 
-[Download the signed APK](https://github.com/pastemedia/Mobile-Ad-Blocker-/releases/download/v2.0/AdShield.apk) · [Release notes](https://github.com/pastemedia/Mobile-Ad-Blocker-/releases/tag/v2.0)
+[Download AdShield 2.1 for Android](https://github.com/pastemedia/Mobile-Ad-Blocker-/releases/download/v2.1/AdShield.apk) · [Release notes](https://github.com/pastemedia/Mobile-Ad-Blocker-/releases/tag/v2.1)
+
+## Browsing protection
+
+**Chrome, Firefox and other browsers** use AdShield's DNS protection when the VPN is running, Filter is on for the browser under Apps, and queries use Android's VPN resolver. Extra web ad domains are enabled by default under Settings → Filtering. Custom encrypted DNS in the browser or Android Private DNS may bypass that protection. A browser can still show empty ad spaces or ads served alongside content.
+
+**Home → Browse with ad blocking** opens a single HTTPS tab with local request and cosmetic filters. Enter an HTTPS URL or search with DuckDuckGo. The tab filters ad hosts, common ad scripts and resource paths, disables third-party cookies and hides common ad slots. The counter covers requests blocked in this tab, separate from VPN totals. Tap it to turn blocking off for the current session if a site breaks. Close and reopen Browse to restore filtering. Android Back navigates to the previous page.
+
+Browse uses Android WebView inside the VPN-excluded AdShield process. It filters independently of VPN state, pauses, the schedule and encrypted resolver selection. Sites can save first-party cookies and local data. Search terms go to DuckDuckGo. The tab has no certificate interception or native JavaScript interface. It cannot remove all ads, including many sponsored posts and video ads. It does not change the layout of pages in other browsers.
 
 AdShield filters ad and tracker domains on Android 10 and newer. It runs a local VPN and needs no root access, subscription or account. This is a personal testing build. The network features still need validation on physical Android devices.
 
 ## Install or update
 
-1. Open **AdShield.apk** on your phone. Allow installation from the app opening the file if Android asks. Existing users of the original GitHub v1.0 release can install over that version with the same signing identity. Keep the existing app installed to retain its settings and history.
+1. Open **AdShield.apk** on your phone. Allow installation from the app opening the file if Android asks. Existing users of the GitHub v1.0 or v2.0 release can install over that version with the same signing identity. Keep the existing app installed to retain its settings and history.
 2. Tap the shield and grant Android’s VPN permission. Only one VPN can run at a time. The green shield indicates DNS filtering is active.
 3. Start with **Balanced**. If a game needs ads for rewards, use **Gaming mode → Reward pause** before requesting the video. A pause affects DNS filtering for all apps. A game may need to retry or restart to load ads.
 

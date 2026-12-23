@@ -33,6 +33,10 @@ fun ProtectionControls(p: Preferences) {
     val c = LocalContext.current
     Panel {
         Title("Filtering")
+        SwitchLine("Extra web ad domains", p[webAds] != false) { v -> c.save { it[webAds] = v } }
+        Hint(
+            "Applies across filtered apps and Browse. In other browsers, custom Secure DNS may skip VPN filtering. Check that Filter is on under Apps."
+        )
         Choices(modes, p[profile] ?: "Balanced") { mode ->
             c.save {
                 it[profile] = mode
@@ -150,7 +154,7 @@ fun Transfers(p: Preferences) {
                 }
         }
     Panel {
-        Title("AdShield 2.0")
+        Title("AdShield 2.1")
         SwitchLine("Daily app update check", p[checkApk] != false) { v ->
             c.save { it[checkApk] = v }
         }

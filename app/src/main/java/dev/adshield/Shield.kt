@@ -230,14 +230,10 @@ class Shield : VpnService() {
                                     val v = (conf[refreshed] ?: 0L) to conf.lists()
                                     val names =
                                         if (version == v) filter.entries
-                                        else withContext(Dispatchers.IO) { loadLists(v.second) }
+                                        else withContext(Dispatchers.IO) { cachedLists(v) }
                                     version = v
                                     filter =
-                                        Filter(
-                                            names,
-                                            conf[allowed].orEmpty(),
-                                            conf[denied].orEmpty(),
-                                        )
+                                        Filter(names, conf[allowed].orEmpty(), conf.blockRules())
                                     logEnabled = conf[logging] == true
                                     if (route != next) {
                                         val uids =

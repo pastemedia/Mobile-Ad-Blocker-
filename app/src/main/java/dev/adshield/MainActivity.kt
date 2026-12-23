@@ -255,6 +255,13 @@ fun Home(p: Preferences, start: () -> Unit) {
                 }
             }
         if (paused) TextButton({ c.command(STOP) }) { Text("Stop VPN") }
+        FilledTonalButton(
+            { c.startActivity(Intent(c, BrowseActivity::class.java)) },
+            Modifier.fillMaxWidth(),
+        ) {
+            Text("Browse with ad blocking")
+        }
+        Hint("Browse blocks ad requests and hides common ad spaces, even when the VPN is off.")
         NetworkStatus(p, active)
         Panel {
             Title("Blocked DNS requests")
