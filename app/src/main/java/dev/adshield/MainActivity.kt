@@ -128,7 +128,8 @@ class MainActivity : ComponentActivity() {
                                         Build.VERSION.SDK_INT >= 33 &&
                                             checkSelfPermission(
                                                 android.Manifest.permission.POST_NOTIFICATIONS
-                                            ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+                                            ) !=
+                                                android.content.pm.PackageManager.PERMISSION_GRANTED
                                     )
                                         notifications.launch(
                                             android.Manifest.permission.POST_NOTIFICATIONS
@@ -212,15 +213,16 @@ fun Home(p: Preferences, start: () -> Unit) {
                     "Paused until " +
                         DateFormat.getTimeInstance(DateFormat.SHORT)
                             .format(java.util.Date(p[pause] ?: 0))
+                Status.Scheduled -> "Outside schedule"
                 Status.Failed -> "Couldn’t start VPN"
                 else -> "Protection off"
             }
         Box(
             Modifier.size(174.dp).clip(CircleShape).background(tone.copy(.09f)).clickable(
                 enabled = state != Status.Starting,
-                onClickLabel = if (active) "Stop" else "Enable",
+                onClickLabel = if (active || state == Status.Scheduled) "Stop" else "Enable",
             ) {
-                if (active) c.command(STOP) else start()
+                if (active || state == Status.Scheduled) c.command(STOP) else start()
             },
             contentAlignment = Alignment.Center,
         ) {
@@ -233,7 +235,7 @@ fun Home(p: Preferences, start: () -> Unit) {
         }
         Text(label, fontWeight = FontWeight.Bold, fontSize = 24.sp, color = tone)
         Hint(
-            if (active) "Tap the shield to stop"
+            if (active || state == Status.Scheduled) "Tap the shield to stop"
             else if (paused) "Tap the shield to resume"
             else "Tap the shield to start local DNS filtering"
         )
@@ -253,6 +255,7 @@ fun Home(p: Preferences, start: () -> Unit) {
                 }
             }
         if (paused) TextButton({ c.command(STOP) }) { Text("Stop VPN") }
+        NetworkStatus(p, active)
         Panel {
             Title("Blocked DNS requests")
             Row(Modifier.fillMaxWidth()) {
@@ -297,7 +300,7 @@ fun Home(p: Preferences, start: () -> Unit) {
             }
         }
         Hint(
-            "AdShield uses Android’s VPN slot. Only DNS requests are filtered. Other VPNs will disconnect. Some games need ads for rewards."
+            "AdShield uses Android’s VPN slot. Other VPNs may disconnect. Firewall rules route traffic through a local relay on the selected network."
         )
     }
 }
@@ -305,7 +308,7 @@ fun Home(p: Preferences, start: () -> Unit) {
 @Composable
 fun Apps(p: Preferences) {
     val c = LocalContext.current
-    val excluded = p[exclusions].orEmpty()
+
     var search by rememberSaveable { mutableStateOf("") }
     val apps by
         produceState<List<Pair<String, String>>?>(null) {
@@ -322,7 +325,14 @@ fun Apps(p: Preferences) {
                         .sortedBy { it.second.lowercase() }
                 }
         }
-    Hint("Turn off protection for apps that need ads. Changes reconnect the VPN.")
+    val totals by remember { History.get(c).totals() }.collectAsState(emptyList())
+    val counts = remember(totals) { totals.associate { it.app to it.count } }
+    Hint(
+        "Switch off a network to block access while the VPN runs. This activates local traffic forwarding and may disrupt connections. Firewall rules override DNS exclusions."
+    )
+    Hint(
+        "Blocked queries since v2 • Unattributed ${counts["Unattributed"]?:0}. Android often hides DNS ownership."
+    )
     OutlinedTextField(
         search,
         { search = it },
@@ -338,11 +348,29 @@ fun Apps(p: Preferences) {
     else if (results.isEmpty()) Hint("No matching apps")
     LazyColumn {
         items(results, key = { it.first }) { (pkg, name) ->
-            SwitchLine(name, pkg !in excluded) { on ->
-                c.save {
-                    val current = it[exclusions].orEmpty()
-                    it[exclusions] = if (on) current - pkg else current + pkg
+            Column(Modifier.padding(vertical = 8.dp)) {
+                Title(name)
+                Hint("${counts[pkg]?:0} blocked DNS requests")
+                Row(
+                    Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    for ((key, label) in
+                        listOf(exclusions to "Filter", noWifi to "Wi-Fi", noData to "Mobile")) {
+                        val on = pkg !in p[key].orEmpty()
+                        FilterChip(
+                            on,
+                            {
+                                c.save {
+                                    val items = it[key].orEmpty()
+                                    it[key] = if (pkg in items) items - pkg else items + pkg
+                                }
+                            },
+                            { Text(label + if (on) " on" else " off") },
+                        )
+                    }
                 }
+                HorizontalDivider()
             }
         }
     }
@@ -404,13 +432,14 @@ fun Settings(p: Preferences) {
         Modifier.verticalScroll(rememberScrollState()).padding(bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
+        ProtectionControls(p)
         Panel {
             Title("Protection")
             SwitchLine("Resume after reboot", p[boot] == true) { on -> c.save { it[boot] = on } }
             Hint("Restarts only if protection was running and VPN permission is still granted.")
             SwitchLine("Daily updates", p[updates] != false) { on -> c.save { it[updates] = on } }
             Hint(
-                "HaGeZi Normal • GPL v3\n" +
+                "HaGeZi • ${p.lists().joinToString()} • GPL v3\n" +
                     (p[refreshed]?.let {
                         "Updated " + DateFormat.getDateTimeInstance().format(java.util.Date(it))
                     } ?: "Bundled list")
@@ -489,10 +518,11 @@ fun Settings(p: Preferences) {
                 }
             }
         }
+        Transfers(p)
         Panel {
             Title("Privacy")
             Hint(
-                "Matching runs locally. Allowed lookups use your network’s DNS. Updates contact GitHub. No analytics or remote VPN. Manage optional history in Activity."
+                "Matching runs locally. Allowed lookups use the selected resolver. Updates contact GitHub. No analytics or remote VPN. Manage optional history in Activity."
             )
             Hint(
                 "Apps with built-in DNS and Android Private DNS can bypass filtering. Ads hosted with content may still appear."

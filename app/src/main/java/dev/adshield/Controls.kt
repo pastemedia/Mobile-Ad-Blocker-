@@ -1,0 +1,221 @@
+package dev.adshield
+
+import android.app.TimePickerDialog
+import android.net.Uri
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts.*
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.datastore.preferences.core.*
+import androidx.work.*
+import java.io.File
+import kotlinx.coroutines.*
+
+@Composable
+fun Choices(options: List<String>, selected: String, change: (String) -> Unit) {
+    Row(
+        Modifier.horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        options.forEach { item -> FilterChip(selected == item, { change(item) }, { Text(item) }) }
+    }
+}
+
+@Composable
+fun ProtectionControls(p: Preferences) {
+    val c = LocalContext.current
+    Panel {
+        Title("Filtering")
+        Choices(modes, p[profile] ?: "Balanced") { mode ->
+            c.save {
+                it[profile] = mode
+                it[game] = false
+            }
+        }
+        Hint(
+            if (p[game] == true) "Gaming uses Pro until you turn it off or choose another profile."
+            else
+                "Light uses HaGeZi Light, Balanced uses Normal and Aggressive uses Pro. Stricter lists may interrupt apps."
+        )
+        SwitchLine("Malware & phishing", p[threats] == true) { v -> c.save { it[threats] = v } }
+        Hint("Adds HaGeZi Threat Intelligence Mini.")
+    }
+    Panel {
+        Title("DNS resolver")
+        Choices(dnsModes, p[resolver] ?: "System") { v -> c.save { it[resolver] = v } }
+        Hint(
+            "System uses your network resolver. DoH and DoT send allowed lookups to Cloudflare over HTTPS or TLS. If encryption fails, lookups fail."
+        )
+    }
+    Panel {
+        Title("Daily schedule")
+        SwitchLine("Limit DNS filtering to hours", p[scheduleOn] == true) { v ->
+            c.save { it[scheduleOn] = v }
+        }
+        if (p[scheduleOn] == true) {
+            Row {
+                for ((key, label) in listOf(startAt to "Start", stopAt to "End")) {
+                    val m = p[key] ?: if (key == startAt) 480 else 1320
+                    TextButton({
+                        TimePickerDialog(
+                                c,
+                                { _, h, min -> c.save { it[key] = h * 60 + min } },
+                                m / 60,
+                                m % 60,
+                                true,
+                            )
+                            .show()
+                    }) {
+                        Text("$label %02d:%02d".format(m / 60, m % 60))
+                    }
+                }
+            }
+            Hint(
+                "Local time. Equal times mean all day. Start the VPN once to arm the schedule. The firewall stays on outside these hours."
+            )
+        }
+    }
+}
+
+@Composable
+fun Transfers(p: Preferences) {
+    val c = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var pending by remember { mutableStateOf<Uri?>(null) }
+    fun task(message: String, body: suspend () -> Unit) {
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) { runCatching { body() }.isSuccess }
+            Toast.makeText(
+                    c,
+                    if (ok) message else "Could not complete. Check the file or retry.",
+                    Toast.LENGTH_LONG,
+                )
+                .show()
+        }
+    }
+    val export =
+        rememberLauncherForActivityResult(CreateDocument("application/json")) { uri ->
+            if (uri != null)
+                task("Settings saved") {
+                    checkNotNull(c.contentResolver.openOutputStream(uri, "wt")).use {
+                        it.write(backup(p).encodeToByteArray())
+                    }
+                }
+        }
+    val importDoc = rememberLauncherForActivityResult(OpenDocument()) { pending = it }
+    if (pending != null)
+        AlertDialog(
+            onDismissRequest = { pending = null },
+            title = { Text("Replace current settings?") },
+            text = {
+                Text(
+                    "Only restore trusted backups. This replaces domain rules, firewall settings, exclusions and schedule. Counters and logging preferences stay as they are."
+                )
+            },
+            confirmButton = {
+                TextButton({
+                    val uri = checkNotNull(pending)
+                    pending = null
+                    task("Settings restored") {
+                        val json =
+                            checkNotNull(c.contentResolver.openInputStream(uri))
+                                .bytes(4000000)
+                                .decodeToString()
+                        c.prefs.edit { restore(json, it) }
+                    }
+                }) {
+                    Text("Restore")
+                }
+            },
+            dismissButton = { TextButton({ pending = null }) { Text("Cancel") } },
+        )
+    val saveApk =
+        rememberLauncherForActivityResult(
+            CreateDocument("application/vnd.android.package-archive")
+        ) { uri ->
+            if (uri != null)
+                task("Verified APK saved. Open it to install.") {
+                    val file = File(c.cacheDir, "verified.apk")
+                    c.verifyApk(file)
+                    checkNotNull(c.contentResolver.openOutputStream(uri, "wt")).use { out ->
+                        file.inputStream().use { it.copyTo(out) }
+                    }
+                }
+        }
+    Panel {
+        Title("AdShield 2.0")
+        SwitchLine("Daily app update check", p[checkApk] != false) { v ->
+            c.save { it[checkApk] = v }
+        }
+        Hint(
+            "On unmetered networks, check GitHub and download newer releases for signature verification. Installation is manual."
+        )
+        p[updateMessage]?.let { Hint(it) }
+        TextButton({
+            val req =
+                OneTimeWorkRequestBuilder<ReleaseCheck>()
+                    .setInputData(workDataOf("manual" to true))
+                    .build()
+            WorkManager.getInstance(c)
+                .enqueueUniqueWork("manualRelease", ExistingWorkPolicy.KEEP, req)
+            Toast.makeText(c, "Checking GitHub…", Toast.LENGTH_SHORT).show()
+        }) {
+            Text("Check now")
+        }
+        if (p[updatePath] != null)
+            Button({ saveApk.launch("AdShield.apk") }) { Text("Save verified APK") }
+    }
+    Panel {
+        Title("Backup & restore")
+        Hint(
+            "JSON includes package names and custom rules. Keep it private. History and counters are excluded."
+        )
+        Row {
+            TextButton({ export.launch("AdShield-settings.json") }) { Text("Back up") }
+            TextButton({
+                importDoc.launch(
+                    arrayOf("application/json", "text/plain", "application/octet-stream")
+                )
+            }) {
+                Text("Restore")
+            }
+        }
+    }
+}
+
+@Composable
+fun NetworkStatus(p: Preferences, active: Boolean) {
+    val c = LocalContext.current
+    val privateDns by privateDnsWarning.collectAsState()
+    val bypass by bypassWarning.collectAsState()
+    val blocked by dropped.collectAsState()
+    val running by status.collectAsState()
+    Panel {
+        SwitchLine("Gaming mode", p[game] == true) { v -> c.save { it[game] = v } }
+        if (p[game] == true) {
+            Hint(
+                "Uses Pro for all apps. Reward pause suspends DNS filtering for one minute. Firewall rules stay active."
+            )
+            if (active) OutlinedButton({ c.command(WAIT, 1) }) { Text("Reward pause • 1 min") }
+        } else Hint("${p[profile]?:"Balanced"}  •  ${p[resolver]?:"System"} DNS")
+        if (running == Status.Active || running == Status.Paused || running == Status.Scheduled) {
+            if (privateDns || bypass)
+                Text("Possible DNS bypass", color = MaterialTheme.colorScheme.error)
+            if (privateDns)
+                Hint("Android reports Private DNS on this network. Some lookups may skip AdShield.")
+            if (bypass)
+                Hint(
+                    "A connection used an external DNS port or a known encrypted resolver address. This is a signal, not proof."
+                )
+            if (p[noWifi].orEmpty().isNotEmpty() || p[noData].orEmpty().isNotEmpty())
+                Hint("Firewall dropped $blocked packets this session")
+        }
+    }
+}

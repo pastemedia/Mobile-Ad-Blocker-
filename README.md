@@ -1,48 +1,60 @@
-# AdShield for Android
+# AdShield 2.0 for Android
 
-[Download AdShield 1.0 for Android](https://github.com/pastemedia/Mobile-Ad-Blocker-/releases/download/v1.0/AdShield.apk) · [Release notes](https://github.com/pastemedia/Mobile-Ad-Blocker-/releases/tag/v1.0)
+[Download the signed APK](https://github.com/pastemedia/Mobile-Ad-Blocker-/releases/download/v2.0/AdShield.apk) · [Release notes](https://github.com/pastemedia/Mobile-Ad-Blocker-/releases/tag/v2.0)
 
-AdShield is a local DNS filter for Android 10 and newer. It uses the phone’s VPN slot to handle lookups to two virtual DNS addresses. It does not install a certificate, inspect HTTPS content, or route web traffic through a remote VPN.
+AdShield filters ad and tracker domains on Android 10 and newer. It runs a local VPN and needs no root access, subscription or account. This is a personal testing build. The network features still need validation on physical Android devices.
 
-## Install and use
+## Install or update
 
-1. Download AdShield.apk to your Android phone and open it. If prompted, allow installation from the app opening the file. You can turn that permission back off after installation.
-2. Open AdShield. Tap the shield, allow notifications for convenient controls, and accept Android’s VPN prompt. Starting AdShield can disconnect another VPN. The shield turns green when the filter is running.
-3. Open a game. To test a specific domain, add it under **Settings → Custom domains → Block**, then open it in a browser using system DNS with secure DNS override disabled. Use a fresh domain such as example.org to avoid cached results. Remove the test rule afterwards.
-4. If an app stops working, turn off its switch in **Apps**. For a rewarded video use a timed pause on Home before requesting the video. Pause keeps the VPN connected and passes DNS queries through. Tap the active shield to release the VPN.
-5. To see blocked domains, enable recording under **Activity**. Tap **Allow** to exempt a domain and its subdomains for every app. Allow takes priority over block. Remove rules in Settings.
-6. To add the shortcut, edit Android Quick Settings and drag the AdShield tile into the active area. Enable restart after reboot in Settings if desired. Some manufacturers restrict background startup.
+1. Open **AdShield.apk** on your phone. Allow installation from the app opening the file if Android asks. Existing users of the original GitHub v1.0 release can install over that version with the same signing identity. Keep the existing app installed to retain its settings and history.
+2. Tap the shield and grant Android’s VPN permission. Only one VPN can run at a time. The green shield indicates DNS filtering is active.
+3. Start with **Balanced**. If a game needs ads for rewards, use **Gaming mode → Reward pause** before requesting the video. A pause affects DNS filtering for all apps. A game may need to retry or restart to load ads.
 
-## Limits and privacy
+## Controls
 
-- Counters measure blocked DNS queries. A single ad may cause several queries, and tracking domains also contribute.
-- The local tunnel handles standard UDP DNS to its configured virtual resolvers. Android Private DNS, app-specific encrypted DNS, direct IP connections, TCP-only DNS, cached ads and ads served from content domains can escape filtering. If the counter stays at zero, check your Private DNS setting. Turning off encrypted DNS can reduce privacy.
-- Allowed requests go through Android’s resolver on the underlying network. That resolver can see the requested domains. Blocking returns NXDOMAIN. An unavailable network or failed upstream lookup returns SERVFAIL.
-- Daily totals stay on the device. Domain history is off by default. When enabled, Activity shows up to 150 recent blocked requests within 24 hours. Up to 500 records are stored. Older records are pruned on new entries and by scheduled cleanup, which Android may defer. Turning off recording clears the records.
-- HaGeZi Normal is included unmodified in app/src/main/assets/normal.txt under the [project license](app/src/main/assets/LICENSE-HaGeZi). [Upstream source](https://github.com/hagezi/dns-blocklists/blob/main/wildcard/multi-onlydomains.txt). Daily and manual refreshes contact raw.githubusercontent.com over HTTPS. GitHub can see the connection IP. No DNS logs are uploaded. Invalid or incomplete updates leave the previous list in use.
-- The APK is for direct personal testing. The private signing key is excluded from the source archive. A build signed with a different key requires uninstalling the previous app first, which deletes its settings and history.
+| Where | What you can do |
+|---|---|
+| Home | Start or stop protection, pause for 5, 15 or 30 minutes, or enable Gaming mode for the Pro list and a one-minute reward pause. Gaming mode applies across apps. |
+| Apps | Disable filtering for individual launchable apps. Turn Wi-Fi or Mobile off for an app to block that connection while the VPN runs. Network restrictions take priority over exclusions. |
+| Activity | Opt into local blocked-domain history and allow individual domains. Turning off recording clears entries. Up to 500 entries are stored and the most recent 150 within 24 hours are shown. Android can defer cleanup. |
+| Settings → Filtering | Choose Light, Balanced or Aggressive for HaGeZi Light, Normal or Pro. Optionally add Threat Intelligence Mini for malware and phishing. Custom allow rules take priority and cover subdomains. |
+| Settings → DNS resolver | Use the system resolver or send allowed queries to Cloudflare using DNS over HTTPS or DNS over TLS. Encrypted modes fail the lookup if the chosen transport fails. |
+| Settings → Daily schedule | Pick local start and end times. Overnight ranges work. Equal times enable all-day filtering. Start the VPN once. DNS filtering follows the schedule while firewall rules remain active. Stopping the VPN disables both. |
+| Settings → Backup & restore | Export preferences, domain rules and app selections as plain JSON. Keep it private. Restore only trusted files. Logs, statistics, active state and recording consent are excluded. |
+| Settings → AdShield 2.0 | Check for stable GitHub releases. Automatic checks run daily on an unmetered network when battery permits. A newer APK is downloaded for SHA-256, package, version and signing certificate checks. Save and open it manually to install. |
 
-## Build
+The Quick Settings tile toggles protection. Optional reboot recovery requires prior VPN consent and a running session before restart. Daily list updates refresh selected feeds. Failed validation keeps that feed’s previous file.
 
-Open the project root in Android Studio, or use JDK 17 with Android SDK Platform 35, Android Build Tools 34.0.0 and platform-tools installed. Set ANDROID_HOME to the SDK directory. The Gradle wrapper downloads Gradle 8.10.2. Dependencies come from Google Maven, Maven Central and Gradle Plugin Portal.
+## Network behavior and limitations
 
-    ./gradlew testDebugUnitTest assembleDebug
+- The default VPN routes only the two virtual DNS addresses. Standard UDP DNS requests are filtered locally. No web content is decrypted. An app using its own encrypted DNS, direct IP connections, cached ads or ads hosted with content can still display advertising.
+- If a firewall rule applies on the current network, the VPN routes both IP families through an on-device TCP/UDP relay built with gVisor. The relay opens direct outbound sockets under the excluded AdShield UID. It does not send traffic to a remote VPN. When no rule applies, the relay shuts down. This reduces work during ordinary DNS filtering. Battery savings have not been measured.
+- The firewall uses Android connection ownership and network callbacks. Unidentified non-DNS flows are dropped in relay mode. Unattributed DNS can still be resolved. ICMP, fragments, IPv6 extension chains and some local network traffic are unsupported. Unknown networks use both restriction lists. Shared Android UIDs share restrictions. Switching networks or changing rules can interrupt connections. Do not rely on this testing build as a security boundary.
+- Possible bypass warnings use Android Private DNS status and, during relay mode, external DNS ports and known resolver addresses. They can miss custom encrypted resolvers and can flag ordinary connections. They do not prove a bypass.
+- Counts represent blocked DNS requests. Multiple requests can relate to one ad. Android may report a system resolver, shared UID or no owner. These requests are labeled **Unattributed**. Per-app counts begin with v2.0. Existing daily totals are preserved.
+- GitHub sees update requests. The selected resolver sees allowed queries. There are no analytics uploads. Local history and aggregate counts stay on the device.
+
+## Build and test
+
+Open in Android Studio or use JDK 17, Android SDK 35 and build tools 34.0.0 with ANDROID_HOME set. Gradle uses the bundled wrapper. Native libraries are included for arm64-v8a, armeabi-v7a, x86 and x86_64.
+
+    ./gradlew testDebugUnitTest lintDebug assembleDebug
     adb install -r app/build/outputs/apk/debug/app-debug.apk
 
-For a personal release build, run `./gradlew assembleRelease` and use Android Studio’s signed APK workflow or Android SDK zipalign and apksigner with your own key. Keep that key private for future upgrades.
+To rebuild the local relay on Linux x86_64, install Go 1.24.6 and set ANDROID_NDK_HOME to Android NDK r27d. Run these commands before building the APK.
 
-## Device acceptance checklist
+    (cd firewall && go test -v ./...)
+    ./firewall/build.sh
+    ./gradlew assembleRelease
 
-- Check activation, permission refusal, notification controls, tile, VPN revocation, stop and restart.
-- Test ordinary browsing, a blocked game ad, a rewarded video during pause, and an excluded app. Verify resumed blocking when each timer ends.
-- Switch Wi-Fi to mobile data, try airplane mode, then reconnect. Check browsing and blocked counts recover. Restart with reboot preference on and off.
-- Check manual updates online and offline. Confirm an old list still blocks after a failed update.
-- Verify logging is optional and clearing works. Compare battery and memory use during an hour of normal gameplay with protection on and off.
+Sign your own release with Android Studio or zipalign and apksigner. Private signing keys are excluded. A differently signed build cannot replace the official APK in place.
 
-## Verification for version 1.0
+## Verification
 
-The release assembled successfully. All eight JVM tests passed, covering domain matching with real list entries, ordinary domains, custom input, allow precedence, corrupt downloads, malformed queries, NXDOMAIN and IPv4/IPv6 UDP checksums. Android lint reported zero errors and nine warnings about available upgrades and legacy backup configuration. Backup is disabled. The manifest documents a scoped lint exception for the system-exempt foreground service because Android allows user-authorized VPNs without exact-alarm permission.
+JVM tests cover the bundled blocklists, domain matching, malformed DNS, checksums, scheduling, profiles, firewall decisions, bypass signals, version comparisons and settings backups. The Go tests pass synthetic TCP and UDP traffic through the local relay to an in-memory echo endpoint. These tests do not simulate Android’s VPN service or a mobile carrier.
 
-The APK passed Android signature verification (v3), 16 KB native-library alignment, ZIP integrity and a byte comparison of the packaged blocklist. Android device tests in the checklist remain unverified because no phone was connected and hardware virtualization was unavailable.
+Before relying on the build, test installation over v1.0, network handovers with each firewall rule, DNS encryption and failure handling, app attribution, scheduled pauses, reboot behavior, battery use and backup restoration on your phone.
 
-APK SHA-256 is `f4cf5881154e15f048e28dd114726941a7f7de3c1fcf70300dd2b63877f47af8`.
+## Third-party sources
+
+The [HaGeZi lists](https://github.com/hagezi/dns-blocklists/tree/main/wildcard) are included unmodified under GPL v3. The bundled files correspond to light-onlydomains, multi-onlydomains, pro-onlydomains and tif.mini-onlydomains. The relay uses [gVisor](https://github.com/google/gvisor) and modules pinned in firewall/go.mod. Third-party license texts are in app/src/main/assets. The project license is in LICENSE.

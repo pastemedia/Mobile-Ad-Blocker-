@@ -4,6 +4,8 @@ import android.content.Context
 import androidx.datastore.preferences.core.*
 import androidx.datastore.preferences.preferencesDataStore
 import androidx.room.*
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.work.*
 import java.io.File
 import java.net.URL
@@ -30,6 +32,8 @@ val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 @Entity
 data class Hit(@PrimaryKey(autoGenerate = true) val id: Long = 0, val time: Long, val host: String)
 
+@Entity data class AppCount(@PrimaryKey val app: String, val count: Long)
+
 @Dao
 abstract class Stats {
     @Query("SELECT * FROM Daily ORDER BY day DESC") abstract fun days(): Flow<List<Daily>>
@@ -46,8 +50,17 @@ abstract class Stats {
     @Query("DELETE FROM Hit WHERE time<=:cutoff OR id <= (SELECT MAX(id)-500 FROM Hit)")
     abstract suspend fun prune(cutoff: Long = System.currentTimeMillis() - 86400000L)
 
+    @Query("SELECT * FROM AppCount ORDER BY count DESC") abstract fun totals(): Flow<List<AppCount>>
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE) abstract suspend fun createApp(row: AppCount)
+
+    @Query("UPDATE AppCount SET count=count+1 WHERE app=:app")
+    abstract suspend fun bump(app: String)
+
     @Transaction
-    open suspend fun record(host: String?) {
+    open suspend fun record(host: String?, app: String) {
+        createApp(AppCount(app, 0))
+        bump(app)
         val day = LocalDate.now().toString()
         add(Daily(day, 0))
         increment(day)
@@ -58,7 +71,7 @@ abstract class Stats {
     }
 }
 
-@Database(entities = [Daily::class, Hit::class], version = 1, exportSchema = false)
+@Database(entities = [Daily::class, Hit::class, AppCount::class], version = 2, exportSchema = false)
 abstract class History : RoomDatabase() {
     abstract fun stats(): Stats
 
@@ -70,6 +83,15 @@ abstract class History : RoomDatabase() {
             val db =
                 instance
                     ?: Room.databaseBuilder(c.applicationContext, History::class.java, "history")
+                        .addMigrations(
+                            object : Migration(1, 2) {
+                                override fun migrate(db: SupportSQLiteDatabase) {
+                                    db.execSQL(
+                                        "CREATE TABLE AppCount (app TEXT NOT NULL PRIMARY KEY, count INTEGER NOT NULL)"
+                                    )
+                                }
+                            }
+                        )
                         .build()
             instance = db
             return db.stats()
@@ -77,19 +99,20 @@ abstract class History : RoomDatabase() {
     }
 }
 
-const val SOURCE =
-    "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/multi-onlydomains.txt"
-
-fun Context.loadList(): Set<String> {
-    val file = File(filesDir, "normal.txt")
-    if (file.exists())
-        runCatching {
-            return Filter.parse(file.inputStream())
-        }
-    return Filter.parse(assets.open("normal.txt"))
-}
-
 fun schedule(c: Context) {
+    WorkManager.getInstance(c)
+        .enqueueUniquePeriodicWork(
+            "releases",
+            ExistingPeriodicWorkPolicy.KEEP,
+            PeriodicWorkRequestBuilder<ReleaseCheck>(24, TimeUnit.HOURS)
+                .setConstraints(
+                    Constraints.Builder()
+                        .setRequiredNetworkType(NetworkType.UNMETERED)
+                        .setRequiresBatteryNotLow(true)
+                        .build()
+                )
+                .build(),
+        )
     val work =
         PeriodicWorkRequestBuilder<Refresh>(24, TimeUnit.HOURS)
             .setInitialDelay(24, TimeUnit.HOURS)
@@ -120,30 +143,39 @@ class Refresh(c: Context, p: WorkerParameters) : CoroutineWorker(c, p) {
             val c = applicationContext
             if (!inputData.getBoolean("manual", false) && c.prefs.data.first()[updates] == false)
                 return@withContext Result.success()
-            val temp = File.createTempFile("list", ".tmp", c.filesDir)
+            val selected = c.prefs.data.first().lists()
             try {
-                URL(SOURCE)
-                    .openConnection()
-                    .apply {
-                        connectTimeout = 12000
-                        readTimeout = 20000
-                    }
-                    .getInputStream()
-                    .use { input ->
-                        temp.outputStream().use { out ->
-                            val buf = ByteArray(16384)
-                            var total = 0
-                            while (true) {
-                                val n = input.read(buf)
-                                if (n < 0) break
-                                total += n
-                                require(total <= 16000000)
-                                out.write(buf, 0, n)
+                for (name in selected) {
+                    val temp = File.createTempFile("list", ".tmp", c.filesDir)
+                    try {
+                        URL(
+                                "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/${lists.getValue(name)}-onlydomains.txt"
+                            )
+                            .openConnection()
+                            .apply {
+                                connectTimeout = 12000
+                                readTimeout = 20000
                             }
-                        }
+                            .getInputStream()
+                            .use { input ->
+                                temp.outputStream().use { out ->
+                                    val buf = ByteArray(16384)
+                                    var total = 0
+                                    while (true) {
+                                        val n = input.read(buf)
+                                        if (n < 0) break
+                                        total += n
+                                        require(total <= 16000000)
+                                        out.write(buf, 0, n)
+                                    }
+                                }
+                            }
+                        Filter.parse(temp.inputStream())
+                        check(temp.renameTo(File(c.filesDir, "$name.txt")))
+                    } finally {
+                        temp.delete()
                     }
-                Filter.parse(temp.inputStream())
-                check(temp.renameTo(File(c.filesDir, "normal.txt")))
+                }
                 c.prefs.edit {
                     it[refreshed] = System.currentTimeMillis()
                     it[updateError] = false
@@ -152,8 +184,6 @@ class Refresh(c: Context, p: WorkerParameters) : CoroutineWorker(c, p) {
             } catch (e: Exception) {
                 c.prefs.edit { it[updateError] = true }
                 Result.failure()
-            } finally {
-                temp.delete()
             }
         }
 }

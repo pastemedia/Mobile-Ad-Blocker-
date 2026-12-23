@@ -30,7 +30,7 @@ class Filter(
 
     companion object {
         fun parse(stream: InputStream): Set<String> {
-            val names = HashSet<String>(300000)
+            val names = HashSet<String>()
             var expected = 0
             stream.bufferedReader().useLines { lines ->
                 lines.forEach { line ->

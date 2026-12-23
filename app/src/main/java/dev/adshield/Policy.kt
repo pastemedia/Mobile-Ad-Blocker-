@@ -1,0 +1,93 @@
+package dev.adshield
+
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.time.LocalTime
+
+fun inWindow(start: Int, end: Int, minute: Int): Boolean =
+    if (start < end) minute in start until end else minute >= start || minute < end
+
+fun minuteNow() = LocalTime.now().toSecondOfDay() / 60
+
+fun newer(tag: String, current: String): Boolean {
+    fun parts(v: String): List<Int>? {
+        if (!v.matches(Regex("v?[0-9]{1,5}(\\.[0-9]{1,5}){1,2}"))) return null
+        return v.removePrefix("v").split('.').map { it.toInt() }
+    }
+    val a = parts(tag) ?: return false
+    val b = parts(current) ?: return false
+    for (i in 0..2) {
+        val x = a.getOrNull(i) ?: 0
+        val y = b.getOrNull(i) ?: 0
+        if (x != y) return x > y
+    }
+    return false
+}
+
+data class FlowKey(val proto: Int, val src: InetSocketAddress, val dst: InetSocketAddress) {
+    val dns
+        get() = proto == 17 && dst.port == 53
+
+    val virtual
+        get() = dst.address == v4 || dst.address == v6
+
+    val suspicious
+        get() =
+            (!virtual && dst.port == 53) ||
+                dst.port == 853 ||
+                (dst.port == 443 && dst.address in known)
+
+    companion object {
+        val v4 = InetAddress.getByName("10.111.222.2")
+        val v6 = InetAddress.getByName("fd77:ad::2")
+        val known =
+            listOf(
+                    "1.1.1.1",
+                    "1.0.0.1",
+                    "8.8.8.8",
+                    "8.8.4.4",
+                    "9.9.9.9",
+                    "2606:4700:4700::1111",
+                    "2001:4860:4860::8888",
+                )
+                .map { InetAddress.getByName(it) }
+                .toSet()
+
+        // Drop fragments and IP extension chains rather than forwarding packets without an owner
+        // check.
+        fun parse(b: ByteArray): FlowKey? {
+            if (b.size < 28) return null
+            val six = b.u(0) ushr 4 == 6
+            val off = if (six) 40 else 20
+            if (six) {
+                if (b.size < 48 || b.word(4) + 40 != b.size) return null
+            } else if (b.u(0) != 69 || b.word(2) != b.size || b.word(6) and 0x3fff != 0) return null
+            val proto = b.u(if (six) 6 else 9)
+            if (proto != 17 && proto != 6) return null
+            val len = if (six) 16 else 4
+            fun address(from: Int, port: Int) =
+                InetSocketAddress(InetAddress.getByAddress(b.copyOfRange(from, from + len)), port)
+            return FlowKey(
+                proto,
+                address(off - 2 * len, b.word(off)),
+                address(off - len, b.word(off + 2)),
+            )
+        }
+    }
+}
+
+fun denyFlow(uid: Int, blocked: Set<Int>, dns: Boolean): Boolean =
+    uid in blocked || (uid < 0 && blocked.isNotEmpty() && !dns)
+
+fun activeLists(mode: String, game: Boolean, secure: Boolean) = buildList {
+    add(
+        if (game) "pro"
+        else
+            when (mode) {
+                "Light" -> "light"
+                "Aggressive" -> "pro"
+                else -> "normal"
+            }
+    )
+    if (secure) add("threat")
+}
