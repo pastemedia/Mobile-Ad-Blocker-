@@ -79,3 +79,20 @@ const val hideAds =
  style.textContent='ins.adsbygoogle,iframe[src*="doubleclick.net/"],iframe[id^="google_ads_iframe"],[id^="div-gpt-ad"],[data-ad-slot],[data-ad-client],.ad-container,.ad-banner,.adsbox,.ad-slot,.advertisement,.advertising-banner,.ad-wrapper,#ad-banner,#ad-container,[aria-label="Advertisement" i]{display:none!important}';
  (document.head||document.documentElement).appendChild(style);
 })();"""
+
+enum class BrowseStage {
+    Start,
+    Preparing,
+    Opening,
+    Page,
+    Error,
+}
+
+fun browseStage(request: String?, ready: Boolean, attached: Boolean, failed: Boolean): BrowseStage =
+    when {
+        request == null -> BrowseStage.Start
+        failed -> BrowseStage.Error
+        !ready -> BrowseStage.Preparing
+        !attached -> BrowseStage.Opening
+        else -> BrowseStage.Page
+    }

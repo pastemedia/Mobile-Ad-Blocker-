@@ -30,6 +30,18 @@ class WebRulesTest {
     }
 
     @Test
+    fun startDoesNotNeedAWebView() {
+        assertEquals(BrowseStage.Start, browseStage(null, false, false, false))
+        assertEquals(BrowseStage.Start, browseStage(null, true, true, false))
+        val url = destination("wikipedia.org")!!
+        assertEquals(BrowseStage.Preparing, browseStage(url, false, false, false))
+        assertEquals(BrowseStage.Opening, browseStage(url, true, false, false))
+        assertEquals(BrowseStage.Page, browseStage(url, true, true, false))
+        assertEquals(BrowseStage.Error, browseStage(url, false, false, true))
+        assertEquals(BrowseStage.Error, browseStage(url, true, false, true))
+    }
+
+    @Test
     fun navigation() {
         assertEquals("https://example.org/news", destination("example.org/news"))
         assertEquals("https://duckduckgo.com/?q=weather+today", destination("weather today"))

@@ -154,7 +154,7 @@ fun Transfers(p: Preferences) {
                 }
         }
     Panel {
-        Title("AdShield 2.1")
+        Title("AdShield 2.1.1")
         SwitchLine("Daily app update check", p[checkApk] != false) { v ->
             c.save { it[checkApk] = v }
         }

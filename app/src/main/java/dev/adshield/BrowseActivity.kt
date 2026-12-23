@@ -11,23 +11,29 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import java.io.ByteArrayInputStream
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 
 class BrowseActivity : ComponentActivity() {
-    private var browser: WebView? = null
+    private var browser by mutableStateOf<WebView?>(null)
     private var address by mutableStateOf("")
     private var origin by mutableStateOf("")
     private var notice by mutableStateOf("")
@@ -44,26 +50,68 @@ class BrowseActivity : ComponentActivity() {
             val count by hits.collectAsState()
             val focus = LocalFocusManager.current
             var enabledHere by remember { mutableStateOf(true) }
-            LaunchedEffect(Unit) {
-                withContext(Dispatchers.IO) {
-                    prefs.data.collect { p ->
-                        val lists = cachedLists((p[refreshed] ?: 0L) to p.lists())
-                        filters.value = Filter(lists, p[allowed].orEmpty(), p.blockRules())
+            var request by remember { mutableStateOf<String?>(null) }
+            var failure by remember { mutableStateOf<String?>(null) }
+            var attempt by remember { mutableIntStateOf(0) }
+            val stage = browseStage(request, ready != null, browser != null, failure != null)
+
+            // The initial screen never depends on the WebView provider or disk I/O.
+            LaunchedEffect(request != null, attempt) {
+                if (request == null) return@LaunchedEffect
+                try {
+                    withContext(Dispatchers.IO) {
+                        prefs.data.collect { p ->
+                            val lists = cachedLists((p[refreshed] ?: 0L) to p.lists())
+                            filters.value = Filter(lists, p[allowed].orEmpty(), p.blockRules())
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    failure = "Couldn’t load the ad filters. Try again."
+                }
+            }
+            LaunchedEffect(stage, attempt) {
+                if (stage == BrowseStage.Opening) {
+                    try {
+                        browser = createBrowser()
+                    } catch (e: RuntimeException) {
+                        failure =
+                            "Couldn’t start the browser. Enable or update Android System WebView or Chrome, then retry."
                     }
                 }
             }
-            fun go() {
-                val url = destination(address)
+            fun home() {
+                request = null
+                browser = null
+                filters.value = null
+                notice = ""
+                failure = null
+                busy = false
+                address = ""
+                origin = ""
+                enabledHere = true
+                filtering = true
+                hits.value = 0
+            }
+            fun go(text: String) {
+                val url = destination(text)
                 if (url == null) {
                     notice = "Enter an HTTPS address or search terms."
                     return
                 }
                 focus.clearFocus()
-                browser?.loadUrl(url)
+                notice = ""
+                address = url
+                browser?.loadUrl(url) ?: run { request = url }
             }
             BackHandler {
                 val v = browser
-                if (v != null && v.canGoBack()) v.goBack() else finish()
+                when {
+                    v != null && v.canGoBack() -> v.goBack()
+                    request != null -> home()
+                    else -> finish()
+                }
             }
             MaterialTheme(
                 colorScheme =
@@ -74,78 +122,154 @@ class BrowseActivity : ComponentActivity() {
                     Column(Modifier.safeDrawingPadding().imePadding()) {
                         Row(
                             Modifier.fillMaxWidth().padding(horizontal = 8.dp),
-                            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            TextButton({ finish() }) { Text("Close") }
-                            OutlinedTextField(
-                                address,
-                                { address = it },
-                                Modifier.weight(1f),
-                                singleLine = true,
-                                placeholder = { Text("Search or URL", maxLines = 1) },
-                                keyboardOptions =
-                                    KeyboardOptions(
-                                        keyboardType = KeyboardType.Uri,
-                                        imeAction = ImeAction.Go,
-                                    ),
-                                keyboardActions = KeyboardActions(onGo = { go() }),
-                                enabled = ready != null,
-                            )
-                            TextButton({ go() }, enabled = ready != null) { Text("Go") }
-                        }
-                        Row(
-                            Modifier.fillMaxWidth().padding(horizontal = 12.dp),
-                            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                if (origin == "") "Browse" else origin,
-                                Modifier.weight(1f),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            TextButton({ browser?.reload() }, enabled = origin.isNotEmpty()) {
-                                Text("Reload")
+                            TextButton({ if (request == null) finish() else home() }) {
+                                Text(if (request == null) "Close" else "Home")
                             }
-                            FilterChip(
-                                enabledHere,
-                                {
-                                    enabledHere = !enabledHere
-                                    filtering = enabledHere
-                                    browser?.reload()
-                                },
-                                { Text(if (enabledHere) "$count blocked" else "Ads allowed") },
-                            )
+                            if (stage == BrowseStage.Page) {
+                                OutlinedTextField(
+                                    address,
+                                    { address = it },
+                                    Modifier.weight(1f),
+                                    singleLine = true,
+                                    keyboardOptions =
+                                        KeyboardOptions(
+                                            keyboardType = KeyboardType.Uri,
+                                            imeAction = ImeAction.Go,
+                                        ),
+                                    keyboardActions = KeyboardActions(onGo = { go(address) }),
+                                )
+                                TextButton({ go(address) }) { Text("Go") }
+                            } else Text("AdShield Browse", fontWeight = FontWeight.SemiBold)
                         }
-                        if (busy || ready == null) LinearProgressIndicator(Modifier.fillMaxWidth())
-                        if (notice.isNotEmpty())
-                            Text(
-                                notice,
-                                Modifier.padding(12.dp),
-                                color = MaterialTheme.colorScheme.error,
-                            )
-                        if (origin.isEmpty())
+                        if (stage == BrowseStage.Start) {
                             Column(
-                                Modifier.padding(20.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                                Modifier.fillMaxWidth()
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(horizontal = 24.dp, vertical = 28.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(16.dp),
                             ) {
-                                Title("Browse with AdShield")
-                                Hint(
-                                    "Enter an HTTPS address or search with DuckDuckGo. The counter shows blocked requests during this session. Tap it to change filtering for this tab."
+                                Icon(
+                                    painterResource(R.drawable.shield),
+                                    null,
+                                    Modifier.size(64.dp),
+                                    tint = MaterialTheme.colorScheme.primary,
                                 )
+                                Text(
+                                    "Browse with AdShield",
+                                    fontSize = 23.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                                OutlinedTextField(
+                                    address,
+                                    {
+                                        address = it
+                                        notice = ""
+                                    },
+                                    Modifier.fillMaxWidth(),
+                                    label = { Text("Search or enter a website") },
+                                    singleLine = true,
+                                    keyboardOptions =
+                                        KeyboardOptions(
+                                            keyboardType = KeyboardType.Uri,
+                                            imeAction = ImeAction.Go,
+                                        ),
+                                    keyboardActions = KeyboardActions(onGo = { go(address) }),
+                                )
+                                if (notice.isNotEmpty())
+                                    Text(notice, color = MaterialTheme.colorScheme.error)
+                                Button(
+                                    { go(address) },
+                                    Modifier.fillMaxWidth(),
+                                    enabled = address.isNotBlank(),
+                                ) {
+                                    Text("Search or open")
+                                }
+                                Hint("Searches use DuckDuckGo. Websites open over HTTPS.")
+                                HorizontalDivider()
+                                Text(
+                                    "Quick links",
+                                    Modifier.fillMaxWidth(),
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                for ((label, url) in
+                                    listOf(
+                                        "DuckDuckGo" to "https://duckduckgo.com/",
+                                        "Wikipedia" to "https://www.wikipedia.org/",
+                                    )) {
+                                    OutlinedButton({ go(url) }, Modifier.fillMaxWidth()) {
+                                        Text(label)
+                                    }
+                                }
                                 Hint(
-                                    "This tab uses its own filter and Android WebView’s network settings. The VPN pause, DNS resolver and schedule do not control this tab. Sites can save cookies and local data."
+                                    "Ad blocking starts with your first page. This tab works independently of the VPN. Sites can store cookies and local data."
                                 )
                             }
-                        if (ready != null)
+                        } else if (stage != BrowseStage.Page) {
+                            Column(
+                                Modifier.fillMaxWidth().padding(24.dp),
+                                verticalArrangement = Arrangement.spacedBy(14.dp),
+                            ) {
+                                if (stage == BrowseStage.Error) {
+                                    Text(failure.orEmpty())
+                                    Button({
+                                        browser = null
+                                        filters.value = null
+                                        failure = null
+                                        attempt++
+                                    }) {
+                                        Text("Retry")
+                                    }
+                                } else {
+                                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                                    Text(
+                                        if (stage == BrowseStage.Preparing) "Preparing ad filters…"
+                                        else "Opening website…"
+                                    )
+                                }
+                            }
+                        } else {
+                            Row(
+                                Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    origin.ifEmpty { "Opening…" },
+                                    Modifier.weight(1f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                TextButton({ browser?.reload() }) { Text("Reload") }
+                                FilterChip(
+                                    enabledHere,
+                                    {
+                                        enabledHere = !enabledHere
+                                        filtering = enabledHere
+                                        browser?.reload()
+                                    },
+                                    { Text(if (enabledHere) "$count blocked" else "Ads allowed") },
+                                )
+                            }
+                            if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                            if (notice.isNotEmpty())
+                                Text(
+                                    notice,
+                                    Modifier.padding(12.dp),
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            val current = checkNotNull(browser)
+                            val first = checkNotNull(request)
                             AndroidView(
-                                factory = { createBrowser().also { browser = it } },
+                                factory = { current.apply { loadUrl(first) } },
                                 modifier = Modifier.fillMaxWidth().weight(1f),
                                 onRelease = { v ->
                                     v.stopLoading()
                                     v.destroy()
-                                    browser = null
                                 },
                             )
+                        }
                     }
                 }
             }
