@@ -1,0 +1,19 @@
+name: Publish signed AdShield 2.1.1
+on:
+  push:
+    branches: [publish-adshield-v2.1.1]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Verify and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo 'c401c3b6d1e20db86d1e60edf6ea4326d1f9cb1a55cb2a2ed61e4e6cffb93554  AdShield.apk' | sha256sum -c -
+          gh release create v2.1.1 AdShield.apk --repo pastemedia/Mobile-Ad-Blocker- --target 41d86dfe77541c8c85a0caec21b99f77c0a47451 --title "AdShield 2.1.1 for Android" --notes-file notes.md
