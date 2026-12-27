@@ -429,7 +429,7 @@ fun Home(p: Preferences, start: () -> Unit, openSecurity: (Int) -> Unit = {}) {
             OutlinedButton({ openSecurity(0) }) { Text("Download sandbox") }
             OutlinedButton({ openSecurity(1) }) { Text("Malware scan") }
             OutlinedButton({ openSecurity(2) }) { Text("Phishing check") }
-            OutlinedButton({ openSecurity(3) }) { Text("Cache cleanup") }
+            OutlinedButton({ openSecurity(3) }) { Text("System cleanup") }
         }
         Hint("Browse blocks ads, intercepts phishing pages, and sandboxes downloads before release.")
         NetworkStatus(p, active)

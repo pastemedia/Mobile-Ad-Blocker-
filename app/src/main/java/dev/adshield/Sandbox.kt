@@ -14,6 +14,8 @@ import android.system.OsConstants
 import android.webkit.CookieManager
 import android.webkit.WebStorage
 import android.webkit.WebView
+import androidx.datastore.preferences.core.edit
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
 import java.net.InetAddress
@@ -24,6 +26,7 @@ import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
+import java.util.zip.ZipInputStream
 import javax.net.ssl.HttpsURLConnection
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -873,7 +876,19 @@ object SandboxStore {
     }
 }
 
-// --- Non-Destructive Junk & Cache Cleanup Engine ---
+// --- Non-Destructive Android Optimization, Update Remains & Uninstall Remains Engine ---
+
+enum class RemainsKind(val label: String) {
+    Update("Update remain"),
+    Uninstall("Uninstall remain"),
+    Junk("Cache / temp"),
+}
+
+data class ApkManifestInfo(
+    val packageName: String,
+    val versionCode: Long,
+    val versionName: String?,
+)
 
 data class CacheCategory(
     val key: String,
@@ -881,6 +896,8 @@ data class CacheCategory(
     val description: String,
     val bytes: Long,
     val defaultSelected: Boolean,
+    val badge: String? = null,
+    val itemCount: Int = 0,
 )
 
 data class FolderJunkItem(
@@ -889,41 +906,432 @@ data class FolderJunkItem(
     val sizeBytes: Long,
     val reason: String,
     val defaultSelected: Boolean,
+    val kind: RemainsKind = RemainsKind.Junk,
+    val isDirectory: Boolean = false,
 )
+
+data class CleanupRunSummary(
+    val freedBytes: Long,
+    val prunedGhostApps: Int,
+)
+
+private fun u16le(b: ByteArray, o: Int): Int =
+    (b[o].toInt() and 0xFF) or ((b[o + 1].toInt() and 0xFF) shl 8)
+
+private fun s32le(b: ByteArray, o: Int): Int =
+    (b[o].toInt() and 0xFF) or
+        ((b[o + 1].toInt() and 0xFF) shl 8) or
+        ((b[o + 2].toInt() and 0xFF) shl 16) or
+        ((b[o + 3].toInt() and 0xFF) shl 24)
+
+/**
+ * Lightweight pure-Kotlin parser for compiled Android binary XML (AXML) inside APK streams.
+ * Extracts <manifest package="..." android:versionCode="..." android:versionName="..."> without
+ * copying multi-hundred-MB APK files to disk.
+ */
+internal fun parseBinaryManifestMetadata(axml: ByteArray): ApkManifestInfo? {
+    if (axml.size < 16 || u16le(axml, 0) != 0x0003) return null
+    var pos = u16le(axml, 2)
+    if (pos !in 8..axml.size) return null
+
+    var strings: Array<String?> = emptyArray()
+    var resIds = IntArray(0)
+
+    while (pos + 8 <= axml.size) {
+        val chunkType = u16le(axml, pos)
+        val headerSize = u16le(axml, pos + 2)
+        val chunkSize = s32le(axml, pos + 4)
+        if (chunkSize < 8 || headerSize < 8 || pos + chunkSize > axml.size) break
+
+        when (chunkType) {
+            0x0001 -> { // RES_STRING_POOL_TYPE
+                if (pos + 28 <= axml.size) {
+                    val strCount = s32le(axml, pos + 8)
+                    val flags = s32le(axml, pos + 16)
+                    val utf8 = (flags and 0x100) != 0
+                    val stringsStart = pos + s32le(axml, pos + 20)
+                    val offsetsBase = pos + headerSize
+                    if (
+                        strCount in 1..65535 &&
+                            stringsStart in pos..(pos + chunkSize) &&
+                            offsetsBase + strCount * 4 <= pos + chunkSize
+                    ) {
+                        strings =
+                            Array(strCount) { i ->
+                                val rel = s32le(axml, offsetsBase + i * 4)
+                                val p = stringsStart + rel
+                                if (rel < 0 || p < stringsStart || p >= pos + chunkSize) null
+                                else if (utf8) {
+                                    var cur = p
+                                    if (cur >= pos + chunkSize) null
+                                    else {
+                                        val b0 = axml[cur++].toInt() and 0xFF
+                                        if ((b0 and 0x80) != 0) cur++
+                                        if (cur >= pos + chunkSize) null
+                                        else {
+                                            val l0 = axml[cur++].toInt() and 0xFF
+                                            val byteLen =
+                                                if ((l0 and 0x80) != 0) {
+                                                    if (cur >= pos + chunkSize) -1
+                                                    else ((l0 and 0x7F) shl 8) or (axml[cur++].toInt() and 0xFF)
+                                                } else l0
+                                            if (byteLen < 0 || cur + byteLen > pos + chunkSize) null
+                                            else String(axml, cur, byteLen, Charsets.UTF_8)
+                                        }
+                                    }
+                                } else {
+                                    if (p + 2 > pos + chunkSize) null
+                                    else {
+                                        var cur = p
+                                        val u0 = u16le(axml, cur)
+                                        cur += 2
+                                        val charLen =
+                                            if ((u0 and 0x8000) != 0) {
+                                                if (cur + 2 > pos + chunkSize) -1
+                                                else {
+                                                    val u1 = u16le(axml, cur)
+                                                    cur += 2
+                                                    ((u0 and 0x7FFF) shl 16) or u1
+                                                }
+                                            } else u0
+                                        val byteLen = charLen * 2
+                                        if (charLen < 0 || byteLen < 0 || cur + byteLen > pos + chunkSize) null
+                                        else String(axml, cur, byteLen, Charsets.UTF_16LE)
+                                    }
+                                }
+                            }
+                    }
+                }
+            }
+            0x0180 -> { // RES_XML_RESOURCE_MAP_TYPE
+                val count = (chunkSize - headerSize) / 4
+                if (count in 1..65535 && pos + headerSize + count * 4 <= pos + chunkSize) {
+                    resIds = IntArray(count) { i -> s32le(axml, pos + headerSize + i * 4) }
+                }
+            }
+            0x0102 -> { // RES_XML_START_ELEMENT_TYPE
+                val ext = pos + headerSize
+                if (ext + 16 <= pos + chunkSize) {
+                    val nameIdx = s32le(axml, ext + 4)
+                    val elemName = strings.getOrNull(nameIdx)
+                    if (elemName == "manifest") {
+                        val attrStart = u16le(axml, ext + 8)
+                        val attrSize = u16le(axml, ext + 10)
+                        val attrCount = minOf(u16le(axml, ext + 12), 128)
+                        if (attrSize >= 20) {
+                            var pkg: String? = null
+                            var verLow = 0L
+                            var verHigh = 0L
+                            var verName: String? = null
+                            for (k in 0 until attrCount) {
+                                val a = ext + attrStart + k * attrSize
+                                if (a + 20 > pos + chunkSize) break
+                                val attrNameIdx = s32le(axml, a + 4)
+                                val rawValIdx = s32le(axml, a + 8)
+                                val dataType = axml[a + 15].toInt() and 0xFF
+                                val data = s32le(axml, a + 16)
+                                val attrName = strings.getOrNull(attrNameIdx).orEmpty()
+                                val resId =
+                                    if (attrNameIdx in resIds.indices) resIds[attrNameIdx] else 0
+                                val strVal =
+                                    strings.getOrNull(rawValIdx)
+                                        ?: if (dataType == 0x03) strings.getOrNull(data) else null
+                                when {
+                                    attrName == "package" && !strVal.isNullOrBlank() ->
+                                        pkg = strVal
+                                    (resId == 0x0101021b || attrName == "versionCode") &&
+                                        dataType in 0x10..0x11 ->
+                                        verLow = data.toLong() and 0xFFFF_FFFFL
+                                    (resId == 0x01010577 || attrName == "versionCodeMajor") &&
+                                        dataType in 0x10..0x11 ->
+                                        verHigh = data.toLong() and 0xFFFF_FFFFL
+                                    (resId == 0x0101021c || attrName == "versionName") &&
+                                        !strVal.isNullOrBlank() ->
+                                        verName = strVal
+                                }
+                            }
+                            if (!pkg.isNullOrBlank()) {
+                                return ApkManifestInfo(pkg, (verHigh shl 32) or verLow, verName)
+                            }
+                        }
+                        return null
+                    }
+                }
+            }
+        }
+        pos += chunkSize
+    }
+    return null
+}
+
+internal fun extractApkManifestFromStream(input: InputStream): ApkManifestInfo? =
+    runCatching {
+            ZipInputStream(input.buffered()).use { zis ->
+                var entries = 0
+                while (entries < 256) {
+                    val entry = zis.nextEntry ?: break
+                    entries++
+                    if (entry.name == "AndroidManifest.xml") {
+                        val out = ByteArrayOutputStream(16384)
+                        zis.copyBounded(out, 524_288)
+                        return@use parseBinaryManifestMetadata(out.toByteArray())
+                    }
+                    zis.closeEntry()
+                }
+                null
+            }
+        }
+        .getOrNull()
+
+private val packageDirRegex =
+    Regex(
+        """^(?:com|org|net|io|dev|in|co|me|app|tv|ai|edu|gov)\.[a-z0-9_]+(?:\.[a-z0-9_]+)+$""",
+        RegexOption.IGNORE_CASE,
+    )
+
+private val otaArchiveRegex =
+    Regex(
+        """(?:^|[-_.])(ota|ota_update|incremental_ota|full_ota|firmware_update|system_update)(?:[-_.]|$)""",
+        RegexOption.IGNORE_CASE,
+    )
+
+internal fun looksLikeAndroidPackageDir(name: String): Boolean {
+    val clean = name.trim()
+    return clean.length in 7..160 &&
+        !clean.equals("dev.adshield", ignoreCase = true) &&
+        packageDirRegex.matches(clean)
+}
+
+internal fun isDisposableCacheEntryName(name: String): Boolean {
+    val lower = name.trim().lowercase()
+    if (
+        lower in setOf(".nomedia", "thumbs.db", ".ds_store", "desktop.ini") ||
+            lower.startsWith(".thumbdata")
+    ) {
+        return true
+    }
+    val ext = lower.substringAfterLast('.', "")
+    return ext in setOf("tmp", "temp", "cache", "exo", "log", "cnt", "part", "crdownload")
+}
+
+internal fun classifyApkRemain(
+    manifest: ApkManifestInfo,
+    installedVersions: Map<String, Long>,
+    ageMinutes: Long,
+): Triple<String, Boolean, RemainsKind>? {
+    val pkg = manifest.packageName
+    val installedVer = installedVersions[pkg]
+    return if (installedVer != null) {
+        // Never touch a newer pending update APK or a freshly downloaded (<1h) installer!
+        if (ageMinutes < 60L || manifest.versionCode <= 0L || manifest.versionCode > installedVer) {
+            null
+        } else {
+            val verLabel = manifest.versionName ?: manifest.versionCode.toString()
+            val status =
+                if (manifest.versionCode < installedVer) "older update v$verLabel"
+                else "already installed v$verLabel"
+            Triple(
+                "Superseded app update APK ($pkg • $status)",
+                true,
+                RemainsKind.Update,
+            )
+        }
+    } else if (ageMinutes >= 1440L) {
+        val verLabel = manifest.versionName?.let { " v$it" }.orEmpty()
+        Triple(
+            "Leftover installer APK from uninstalled app ($pkg$verLabel — review before deleting)",
+            false,
+            RemainsKind.Uninstall,
+        )
+    } else {
+        null
+    }
+}
+
+internal fun classifyUninstalledPackageFolder(
+    folderName: String,
+    installedLowerPackages: Set<String>,
+    ageMinutes: Long,
+    fileCount: Int,
+    allFilesDisposableCache: Boolean,
+): Triple<String, Boolean, RemainsKind>? {
+    val trimmed = folderName.trim()
+    val lower = trimmed.lowercase()
+    if (looksLikeAndroidPackageDir(trimmed)) {
+        if (lower in installedLowerPackages || ageMinutes < 1440L) return null
+        return if (fileCount == 0 || allFilesDisposableCache) {
+            Triple(
+                "Uninstalled app leftover folder ($trimmed • empty/cache remain)",
+                true,
+                RemainsKind.Uninstall,
+            )
+        } else {
+            Triple(
+                "Uninstalled app leftover folder ($trimmed • $fileCount file(s), review before deleting)",
+                false,
+                RemainsKind.Uninstall,
+            )
+        }
+    }
+    if (
+        fileCount == 0 &&
+            ageMinutes >= 1440L &&
+            lower in setOf("cache", "temp", "tmp", ".thumbnails", "crash", "logs", "oat")
+    ) {
+        return Triple(
+            "Empty leftover '$trimmed' skeleton directory",
+            true,
+            RemainsKind.Junk,
+        )
+    }
+    return null
+}
+
+internal fun classifyRemainOrSafeJunk(
+    name: String,
+    sizeBytes: Long,
+    lastModifiedMs: Long,
+    nowMs: Long = System.currentTimeMillis(),
+): Triple<String, Boolean, RemainsKind>? {
+    val trimmed = name.trim()
+    val lower = trimmed.lowercase()
+    if (lower in setOf("thumbs.db", ".ds_store", "desktop.ini")) {
+        return Triple("OS folder thumbnail/metadata cache", true, RemainsKind.Junk)
+    }
+    val ageMinutes = if (lastModifiedMs > 0L) (nowMs - lastModifiedMs) / 60_000L else 120L
+
+    // System & OTA update staging remains
+    if (
+        ageMinutes >= 60L &&
+            (lower.endsWith(".ota.tmp") ||
+                lower == "payload_properties.txt" ||
+                lower == "care_map.pb" ||
+                lower == "care_map.txt" ||
+                (otaArchiveRegex.containsMatchIn(lower) &&
+                    (lower.endsWith(".part") ||
+                        lower.endsWith(".crdownload") ||
+                        lower.endsWith(".tmp"))))
+    ) {
+        return Triple(
+            "Abandoned Android system/OTA update staging remain",
+            true,
+            RemainsKind.Update,
+        )
+    }
+    if (
+        ageMinutes >= 7 * 1440L &&
+            sizeBytes >= 10_000_000L &&
+            (lower.endsWith(".zip") || lower.endsWith(".bin")) &&
+            otaArchiveRegex.containsMatchIn(lower)
+    ) {
+        return Triple(
+            "Old system/OTA update archive (>7d old — review before deleting)",
+            false,
+            RemainsKind.Update,
+        )
+    }
+
+    // Split-APK installer bundles left behind after installation
+    val ext = lower.substringAfterLast('.', "")
+    if (ext in setOf("apks", "xapk") && ageMinutes >= 7 * 1440L) {
+        return Triple(
+            "Old split-APK update bundle (>7d old — review before deleting)",
+            false,
+            RemainsKind.Update,
+        )
+    }
+
+    // Partial downloads & interrupted update stubs
+    val partialExts = listOf(".crdownload", ".part", ".partial", ".download", ".tmp", ".temp")
+    if (partialExts.any { lower.endsWith(it) } && ageMinutes >= 60L) {
+        return Triple(
+            "Abandoned partial download or temp stub (>1h old)",
+            true,
+            RemainsKind.Junk,
+        )
+    }
+    if (sizeBytes == 0L && ext in setOf("tmp", "temp", "log", "bak", "old", "cache")) {
+        return Triple("Empty 0-byte temporary file", true, RemainsKind.Junk)
+    }
+
+    // Orphaned media-player & gallery thumbnail cache blobs
+    if ((ext == "exo" || lower.startsWith(".thumbdata")) && ageMinutes >= 1440L) {
+        return Triple(
+            "Orphaned media/thumbnail cache blob (>24h old)",
+            true,
+            RemainsKind.Junk,
+        )
+    }
+
+    // Crash dumps, tombstones, heap dumps & diagnostic logs
+    if (
+        ageMinutes >= 1440L &&
+            (lower.startsWith("hs_err_pid") ||
+                lower.startsWith("tombstone_") ||
+                ext in setOf("dmp", "mdmp", "hprof"))
+    ) {
+        return Triple(
+            "Old crash/diagnostic dump (>24h old — review before deleting)",
+            false,
+            RemainsKind.Junk,
+        )
+    }
+    if (ext in setOf("log", "bak", "old") && ageMinutes >= 1440L) {
+        return Triple(
+            "Old diagnostic log or .bak backup (>24h old — review before deleting)",
+            false,
+            RemainsKind.Junk,
+        )
+    }
+    return null
+}
 
 fun classifySafeJunk(
     name: String,
     sizeBytes: Long,
     lastModifiedMs: Long,
     nowMs: Long = System.currentTimeMillis(),
-): Pair<String, Boolean>? {
-    val trimmed = name.trim()
-    val lower = trimmed.lowercase()
-    if (lower in setOf("thumbs.db", ".ds_store", "desktop.ini")) {
-        return "OS folder thumbnail/metadata cache" to true
-    }
-    val ageMinutes = if (lastModifiedMs > 0L) (nowMs - lastModifiedMs) / 60_000L else 120L
-    val partialExts = listOf(".crdownload", ".part", ".partial", ".download", ".tmp", ".temp")
-    if (partialExts.any { lower.endsWith(it) } && ageMinutes >= 60L) {
-        return "Abandoned partial download or temp stub (>1h old)" to true
-    }
-    val ext = lower.substringAfterLast('.', "")
-    if (sizeBytes == 0L && ext in setOf("tmp", "temp", "log", "bak", "old", "cache")) {
-        return "Empty 0-byte temporary file" to true
-    }
-    if (ext in setOf("log", "bak", "old") && ageMinutes >= 1440L) {
-        return "Old diagnostic log or .bak backup (>24h old — review before deleting)" to false
-    }
-    return null
-}
+): Pair<String, Boolean>? =
+    classifyRemainOrSafeJunk(name, sizeBytes, lastModifiedMs, nowMs)?.let { it.first to it.second }
 
 private const val ACTIVE_TEMP_GRACE_MS = 10 * 60_000L
 
-private fun isProtectedActiveCacheFile(f: File, nowMs: Long): Boolean {
+@Suppress("DEPRECATION")
+private fun queryInstalledVersionMap(context: Context): Map<String, Long> =
+    runCatching {
+            context.packageManager
+                .getInstalledPackages(0)
+                .associate { it.packageName to it.longVersionCode }
+        }
+        .getOrDefault(emptyMap())
+
+@Suppress("DEPRECATION")
+private fun isSupersededSelfUpdateApk(context: Context, apkFile: File): Boolean {
+    if (!apkFile.exists() || Files.isSymbolicLink(apkFile.toPath())) return false
+    return runCatching {
+            val pm = context.packageManager
+            val myCode = pm.getPackageInfo(context.packageName, 0).longVersionCode
+            val archive = pm.getPackageArchiveInfo(apkFile.path, 0)
+            archive == null ||
+                archive.packageName != context.packageName ||
+                archive.longVersionCode <= myCode
+        }
+        .getOrDefault(false)
+}
+
+private fun isProtectedActiveCacheFile(
+    f: File,
+    nowMs: Long,
+    supersededVerifiedApk: Boolean = false,
+): Boolean {
     val name = f.name
-    if (name == "verified.apk" || name == "index.tmp") return true
+    if (name == "index.tmp") return true
+    if (name == "verified.apk") return !supersededVerifiedApk
     if (
-        (name.startsWith("scan-") || name.startsWith("update-") || name.endsWith(".tmp") || name.endsWith(".temp")) &&
+        (name.startsWith("scan-") ||
+            name.startsWith("update-") ||
+            name.endsWith(".tmp") ||
+            name.endsWith(".temp")) &&
             nowMs - f.lastModified() < ACTIVE_TEMP_GRACE_MS
     ) {
         return true
@@ -931,7 +1339,11 @@ private fun isProtectedActiveCacheFile(f: File, nowMs: Long): Boolean {
     return false
 }
 
-private fun folderBytes(dir: File?, nowMs: Long = System.currentTimeMillis(), skipActive: Boolean = false): Long {
+private fun folderBytes(
+    dir: File?,
+    nowMs: Long = System.currentTimeMillis(),
+    skipActive: Boolean = false,
+): Long {
     if (dir == null || !dir.exists() || Files.isSymbolicLink(dir.toPath())) return 0L
     var sum = 0L
     dir.listFiles()?.forEach { child ->
@@ -949,26 +1361,25 @@ suspend fun inspectAppCaches(context: Context): List<CacheCategory> =
     withContext(Dispatchers.IO) {
         val appCtx = context.applicationContext
         val now = System.currentTimeMillis()
-        val cacheBytes =
-            folderBytes(appCtx.cacheDir, now, skipActive = true) +
-                folderBytes(appCtx.externalCacheDir, now, skipActive = true)
+        val verifiedApk = File(appCtx.cacheDir, "verified.apk")
+        val supersededSelfApk = isSupersededSelfUpdateApk(appCtx, verifiedApk)
+        val supersededApkBytes =
+            if (supersededSelfApk && verifiedApk.exists()) verifiedApk.length() else 0L
 
-        val webviewRoot = File(appCtx.applicationInfo.dataDir, "app_webview")
-        val webHttpCacheDirs =
-            listOf(
-                File(webviewRoot, "Default/Cache"),
-                File(webviewRoot, "Default/Code Cache"),
-                File(webviewRoot, "Default/GPUCache"),
-                File(webviewRoot, "Cache"),
-            )
-        val webCacheBytes = webHttpCacheDirs.sumOf { folderBytes(it, now) }
+        val staleUpdateApksBytes =
+            appCtx.cacheDir
+                .listFiles()
+                .orEmpty()
+                .filter {
+                    it.isFile &&
+                        !Files.isSymbolicLink(it.toPath()) &&
+                        it.name.startsWith("update-") &&
+                        it.name.endsWith(".apk") &&
+                        now - it.lastModified() >= ACTIVE_TEMP_GRACE_MS
+                }
+                .sumOf { it.length() }
 
-        val webCookieStorageBytes =
-            folderBytes(File(webviewRoot, "Default/Local Storage"), now) +
-                folderBytes(File(webviewRoot, "Default/IndexedDB"), now) +
-                (File(webviewRoot, "Default/Cookies").takeIf { it.exists() }?.length() ?: 0L)
-
-        val staleTmpBytes =
+        val staleListTmpBytes =
             appCtx.filesDir
                 .listFiles()
                 .orEmpty()
@@ -979,6 +1390,58 @@ suspend fun inspectAppCaches(context: Context): List<CacheCategory> =
                         !isProtectedActiveCacheFile(it, now)
                 }
                 .sumOf { it.length() }
+
+        val webviewRoot = File(appCtx.applicationInfo.dataDir, "app_webview")
+        val updateCompilerDirs =
+            listOf(
+                File(webviewRoot, "Default/Code Cache"),
+                File(webviewRoot, "Default/GPUCache"),
+                File(webviewRoot, "Crashpad/completed"),
+                File(webviewRoot, "Crashpad/new"),
+            )
+        val updateCompilerBytes = updateCompilerDirs.sumOf { folderBytes(it, now) }
+        val totalUpdateRemainsBytes =
+            supersededApkBytes + staleUpdateApksBytes + staleListTmpBytes + updateCompilerBytes
+
+        val rawCacheBytes =
+            folderBytes(appCtx.cacheDir, now, skipActive = true) +
+                folderBytes(appCtx.externalCacheDir, now, skipActive = true)
+        val appCacheBytes = (rawCacheBytes - staleUpdateApksBytes).coerceAtLeast(0L)
+
+        val webHttpCacheDirs =
+            listOf(
+                File(webviewRoot, "Default/Cache"),
+                File(webviewRoot, "Cache"),
+            )
+        val webCacheBytes = webHttpCacheDirs.sumOf { folderBytes(it, now) }
+
+        val webCookieStorageBytes =
+            folderBytes(File(webviewRoot, "Default/Local Storage"), now) +
+                folderBytes(File(webviewRoot, "Default/IndexedDB"), now) +
+                (File(webviewRoot, "Default/Cookies").takeIf { it.exists() }?.length() ?: 0L)
+
+        val installedMap = queryInstalledVersionMap(appCtx)
+        val installedSet = installedMap.keys
+        val conf = appCtx.prefs.data.first()
+        val ghostRulePkgs =
+            (conf[noWifi].orEmpty() + conf[noData].orEmpty() + conf[exclusions].orEmpty())
+                .filter { it != appCtx.packageName && it !in installedSet }
+                .toSet()
+        val ghostDbPkgs =
+            if (appCtx.getDatabasePath("history").exists()) {
+                runCatching {
+                        History.get(appCtx)
+                            .trackedApps()
+                            .filter {
+                                it != "Unattributed" &&
+                                    it != appCtx.packageName &&
+                                    it !in installedSet
+                            }
+                            .toSet()
+                    }
+                    .getOrDefault(emptySet())
+            } else emptySet()
+        val totalGhostApps = (ghostRulePkgs + ghostDbPkgs).size
 
         SandboxStore.ensureLoaded(appCtx)
         val activeQuarantine =
@@ -1000,24 +1463,42 @@ suspend fun inspectAppCaches(context: Context): List<CacheCategory> =
 
         listOf(
             CacheCategory(
+                key = "update_remains",
+                title = "System & app update remains",
+                description = "Already-installed update APKs, interrupted update downloads, stale blocklist staging, and compiled shader/code caches.",
+                bytes = totalUpdateRemainsBytes,
+                defaultSelected = true,
+            ),
+            CacheCategory(
+                key = "uninstall_remains",
+                title = "Uninstalled app remains & DB optimization",
+                description = "Removes ghost firewall/DNS rules and per-app history left by uninstalled apps, compacts SQLite WAL, and trims idle RAM.",
+                bytes = 0L,
+                defaultSelected = true,
+                badge =
+                    if (totalGhostApps > 0) "$totalGhostApps uninstalled app(s)"
+                    else "Optimized",
+                itemCount = totalGhostApps,
+            ),
+            CacheCategory(
                 key = "app_cache",
                 title = "App temporary & network cache",
-                description = "Inactive temporary files in app cache. Preserves active scans, verified updates, rules, and blocklists.",
-                bytes = cacheBytes,
+                description = "Inactive temporary files in app cache. Preserves active scans, pending newer updates, rules, and blocklists.",
+                bytes = appCacheBytes,
                 defaultSelected = true,
             ),
             CacheCategory(
                 key = "web_cache",
-                title = "Browse HTTP & script cache",
-                description = "Cached images, stylesheets, and compiled scripts from AdShield Browse. Preserves logins.",
+                title = "Browse HTTP & media cache",
+                description = "Cached images, stylesheets, and web assets from AdShield Browse. Preserves site logins.",
                 bytes = webCacheBytes,
                 defaultSelected = true,
             ),
             CacheCategory(
                 key = "temp_orphans",
-                title = "Orphaned staging & expired log entries",
-                description = "Stale (>10m) blocklist .tmp files, released sandbox leftovers, and >24h history pruning.",
-                bytes = staleTmpBytes + orphanSandboxBytes,
+                title = "Orphaned sandbox & expired logs",
+                description = "Released sandbox leftovers and >24h blocked-domain log pruning.",
+                bytes = orphanSandboxBytes,
                 defaultSelected = true,
             ),
             CacheCategory(
@@ -1030,15 +1511,20 @@ suspend fun inspectAppCaches(context: Context): List<CacheCategory> =
         )
     }
 
-private fun deleteDirectoryContents(dir: File?, nowMs: Long, skipActive: Boolean = false): Long {
+private fun deleteDirectoryContents(
+    dir: File?,
+    nowMs: Long,
+    skipActive: Boolean = false,
+    supersededVerifiedApk: Boolean = false,
+): Long {
     if (dir == null || !dir.exists() || Files.isSymbolicLink(dir.toPath())) return 0L
     var freed = 0L
     dir.listFiles()?.forEach { child ->
         if (Files.isSymbolicLink(child.toPath())) return@forEach
         if (child.isDirectory) {
-            freed += deleteDirectoryContents(child, nowMs, skipActive)
+            freed += deleteDirectoryContents(child, nowMs, skipActive, supersededVerifiedApk)
             child.delete()
-        } else if (!skipActive || !isProtectedActiveCacheFile(child, nowMs)) {
+        } else if (!skipActive || !isProtectedActiveCacheFile(child, nowMs, supersededVerifiedApk)) {
             val len = child.length()
             if (child.delete()) freed += len
         }
@@ -1046,9 +1532,10 @@ private fun deleteDirectoryContents(dir: File?, nowMs: Long, skipActive: Boolean
     return freed
 }
 
-suspend fun cleanAppCaches(context: Context, selectedKeys: Set<String>): Long {
+suspend fun cleanAppCaches(context: Context, selectedKeys: Set<String>): CleanupRunSummary {
     val appCtx = context.applicationContext
     var freed = 0L
+    var prunedGhostCount = 0
     if ("web_cache" in selectedKeys || "web_sessions" in selectedKeys) {
         withContext(Dispatchers.Main) {
             if ("web_cache" in selectedKeys) {
@@ -1062,17 +1549,35 @@ suspend fun cleanAppCaches(context: Context, selectedKeys: Set<String>): Long {
     }
     withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
-        if ("app_cache" in selectedKeys) {
-            freed += deleteDirectoryContents(appCtx.cacheDir, now, skipActive = true)
-            freed += deleteDirectoryContents(appCtx.externalCacheDir, now, skipActive = true)
-        }
-        if ("web_cache" in selectedKeys) {
-            val webviewRoot = File(appCtx.applicationInfo.dataDir, "app_webview")
-            for (sub in listOf("Default/Cache", "Default/Code Cache", "Default/GPUCache", "Cache")) {
-                freed += deleteDirectoryContents(File(webviewRoot, sub), now)
+        val webviewRoot = File(appCtx.applicationInfo.dataDir, "app_webview")
+        val verifiedApk = File(appCtx.cacheDir, "verified.apk")
+        val supersededSelfApk = isSupersededSelfUpdateApk(appCtx, verifiedApk)
+
+        if ("update_remains" in selectedKeys) {
+            if (supersededSelfApk && verifiedApk.exists() && !Files.isSymbolicLink(verifiedApk.toPath())) {
+                val len = verifiedApk.length()
+                if (verifiedApk.delete()) {
+                    freed += len
+                    appCtx.prefs.edit {
+                        it.remove(updatePath)
+                        it.remove(updateSha256)
+                    }
+                }
             }
-        }
-        if ("temp_orphans" in selectedKeys) {
+            appCtx.cacheDir
+                .listFiles()
+                .orEmpty()
+                .filter {
+                    it.isFile &&
+                        !Files.isSymbolicLink(it.toPath()) &&
+                        it.name.startsWith("update-") &&
+                        it.name.endsWith(".apk") &&
+                        now - it.lastModified() >= ACTIVE_TEMP_GRACE_MS
+                }
+                .forEach { f ->
+                    val len = f.length()
+                    if (f.delete()) freed += len
+                }
             appCtx.filesDir
                 .listFiles()
                 .orEmpty()
@@ -1086,11 +1591,61 @@ suspend fun cleanAppCaches(context: Context, selectedKeys: Set<String>): Long {
                     val len = f.length()
                     if (f.delete()) freed += len
                 }
+            for (sub in listOf("Default/Code Cache", "Default/GPUCache", "Crashpad/completed", "Crashpad/new")) {
+                freed += deleteDirectoryContents(File(webviewRoot, sub), now)
+            }
+        }
+
+        if ("uninstall_remains" in selectedKeys) {
+            val installedSet = queryInstalledVersionMap(appCtx).keys
+            if (installedSet.isNotEmpty()) {
+                var removedPrefPkgs = setOf<String>()
+                appCtx.prefs.edit { prefs ->
+                    for (key in listOf(noWifi, noData, exclusions)) {
+                        val cur = prefs[key].orEmpty()
+                        val dead = cur.filter { it != appCtx.packageName && it !in installedSet }.toSet()
+                        if (dead.isNotEmpty()) {
+                            removedPrefPkgs = removedPrefPkgs + dead
+                            prefs[key] = cur - dead
+                        }
+                    }
+                }
+                val removedDb =
+                    runCatching { History.pruneUninstalledApps(appCtx, installedSet) }
+                        .getOrDefault(0)
+                prunedGhostCount = maxOf(removedPrefPkgs.size, removedDb)
+            }
+            History.compactAndOptimize(appCtx)
+            if (!status.value.running()) {
+                trimFeedCache()
+            } else {
+                val activeFeeds = appCtx.prefs.data.first().lists()
+                trimFeedCache(activeFeeds)
+            }
+        }
+
+        if ("app_cache" in selectedKeys) {
+            freed +=
+                deleteDirectoryContents(
+                    appCtx.cacheDir,
+                    now,
+                    skipActive = true,
+                    supersededVerifiedApk = "update_remains" in selectedKeys && supersededSelfApk,
+                )
+            freed += deleteDirectoryContents(appCtx.externalCacheDir, now, skipActive = true)
+        }
+        if ("web_cache" in selectedKeys) {
+            for (sub in listOf("Default/Cache", "Cache")) {
+                freed += deleteDirectoryContents(File(webviewRoot, sub), now)
+            }
+        }
+        if ("temp_orphans" in selectedKeys) {
             freed += SandboxStore.clearFinishedEntries(appCtx)
             runCatching { History.get(appCtx).prune() }
+            History.compactAndOptimize(appCtx)
         }
     }
-    return freed
+    return CleanupRunSummary(freedBytes = freed, prunedGhostApps = prunedGhostCount)
 }
 
 data class FolderJunkScanResult(
@@ -1099,14 +1654,66 @@ data class FolderJunkScanResult(
     val capReached: Boolean,
 )
 
+private fun inspectFolderSummary(
+    resolver: android.content.ContentResolver,
+    treeUri: Uri,
+    dirDocId: String,
+): Triple<Int, Long, Boolean> {
+    val projection =
+        arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE,
+        )
+    var totalFiles = 0
+    var totalBytes = 0L
+    var allDisposable = true
+    val stack = ArrayDeque<Pair<String, Int>>()
+    stack.add(dirDocId to 0)
+    var visited = 0
+    while (stack.isNotEmpty() && visited < 80) {
+        val (curId, depth) = stack.removeFirst()
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, curId)
+        runCatching {
+            resolver.query(childrenUri, projection, null, null, null)?.use { c ->
+                while (c.moveToNext() && visited < 80) {
+                    visited++
+                    val id = c.getString(0) ?: continue
+                    val childName = c.getString(1) ?: continue
+                    val mime = c.getString(2).orEmpty()
+                    val size = if (c.isNull(3)) 0L else c.getLong(3)
+                    if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                        if (depth < 2) stack.add(id to (depth + 1))
+                        else allDisposable = false
+                    } else {
+                        totalFiles++
+                        totalBytes += size
+                        if (!isDisposableCacheEntryName(childName)) {
+                            allDisposable = false
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (visited >= 80) allDisposable = false
+    return Triple(totalFiles, totalBytes, allDisposable)
+}
+
 suspend fun scanFolderForSafeJunk(context: Context, treeUri: Uri): FolderJunkScanResult =
     withContext(Dispatchers.IO) {
-        val resolver = context.contentResolver
+        val appCtx = context.applicationContext
+        val resolver = appCtx.contentResolver
+        val installedVersions = queryInstalledVersionMap(appCtx)
+        val installedLower = installedVersions.keys.map { it.lowercase() }.toSet()
+
         val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
         val found = mutableListOf<FolderJunkItem>()
         val queue = ArrayDeque<Pair<String, Int>>()
         queue.add(rootDocId to 0)
         var scannedCount = 0
+        var apkInspectedCount = 0
         var hitCap = false
         val now = System.currentTimeMillis()
 
@@ -1135,16 +1742,81 @@ suspend fun scanFolderForSafeJunk(context: Context, treeUri: Uri): FolderJunkSca
                         val mime = cursor.getString(2).orEmpty()
                         val size = if (cursor.isNull(3)) 0L else cursor.getLong(3)
                         val modified = if (cursor.isNull(4)) 0L else cursor.getLong(4)
+                        val ageMinutes = if (modified > 0L) (now - modified) / 60_000L else 1440L
                         val isDir = mime == DocumentsContract.Document.MIME_TYPE_DIR
+                        val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
+
                         if (isDir) {
-                            if (depth < 2 && !name.equals("Android", ignoreCase = true)) {
+                            if (
+                                looksLikeAndroidPackageDir(name) ||
+                                    name.lowercase() in
+                                        setOf("cache", "temp", "tmp", ".thumbnails", "crash", "logs", "oat")
+                            ) {
+                                val (fileCount, dirBytes, allCache) =
+                                    inspectFolderSummary(resolver, treeUri, childId)
+                                val dirMatch =
+                                    classifyUninstalledPackageFolder(
+                                        folderName = name,
+                                        installedLowerPackages = installedLower,
+                                        ageMinutes = ageMinutes,
+                                        fileCount = fileCount,
+                                        allFilesDisposableCache = allCache,
+                                    )
+                                if (dirMatch != null) {
+                                    found.add(
+                                        FolderJunkItem(
+                                            uri = docUri,
+                                            name = "$name/",
+                                            sizeBytes = dirBytes,
+                                            reason = dirMatch.first,
+                                            defaultSelected = dirMatch.second,
+                                            kind = dirMatch.third,
+                                            isDirectory = true,
+                                        )
+                                    )
+                                    continue
+                                }
+                            }
+                            if (depth < 2 && !name.equals("data", ignoreCase = true) && !name.equals("obb", ignoreCase = true)) {
                                 queue.add(childId to (depth + 1))
                             }
                         } else {
-                            val match = classifySafeJunk(name, size, modified, now)
+                            val lower = name.trim().lowercase()
+                            if (
+                                lower.endsWith(".apk") &&
+                                    ageMinutes >= 60L &&
+                                    apkInspectedCount < 40 &&
+                                    installedVersions.isNotEmpty()
+                            ) {
+                                apkInspectedCount++
+                                val manifest =
+                                    runCatching {
+                                            openExternalContentStream(appCtx, docUri).use { stream ->
+                                                extractApkManifestFromStream(stream)
+                                            }
+                                        }
+                                        .getOrNull()
+                                if (manifest != null) {
+                                    val apkMatch =
+                                        classifyApkRemain(manifest, installedVersions, ageMinutes)
+                                    if (apkMatch != null) {
+                                        found.add(
+                                            FolderJunkItem(
+                                                uri = docUri,
+                                                name = name,
+                                                sizeBytes = size,
+                                                reason = apkMatch.first,
+                                                defaultSelected = apkMatch.second,
+                                                kind = apkMatch.third,
+                                            )
+                                        )
+                                    }
+                                    continue
+                                }
+                            }
+
+                            val match = classifyRemainOrSafeJunk(name, size, modified, now)
                             if (match != null) {
-                                val docUri =
-                                    DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
                                 found.add(
                                     FolderJunkItem(
                                         uri = docUri,
@@ -1152,6 +1824,7 @@ suspend fun scanFolderForSafeJunk(context: Context, treeUri: Uri): FolderJunkSca
                                         sizeBytes = size,
                                         reason = match.first,
                                         defaultSelected = match.second,
+                                        kind = match.third,
                                     )
                                 )
                             }
@@ -1162,7 +1835,12 @@ suspend fun scanFolderForSafeJunk(context: Context, treeUri: Uri): FolderJunkSca
         }
         if (queue.isNotEmpty() && (scannedCount >= 1500 || found.size >= 200)) hitCap = true
         FolderJunkScanResult(
-            items = found.sortedByDescending { it.sizeBytes },
+            items =
+                found.sortedWith(
+                    compareBy<FolderJunkItem> { it.kind.ordinal }
+                        .thenByDescending { it.defaultSelected }
+                        .thenByDescending { it.sizeBytes }
+                ),
             scannedCount = scannedCount,
             capReached = hitCap,
         )

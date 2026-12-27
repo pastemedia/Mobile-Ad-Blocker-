@@ -325,7 +325,16 @@ class Shield : VpnService() {
                                         }
                                     val portRules =
                                         conf[blockRiskyPorts] == true || conf[strictDns] == true
-                                    val needRelay = restricted.isNotEmpty() || portRules
+                                    val uids =
+                                        restricted
+                                            .mapNotNull {
+                                                runCatching {
+                                                        packageManager.getPackageUid(it, 0)
+                                                    }
+                                                    .getOrNull()
+                                            }
+                                            .toSet()
+                                    val needRelay = uids.isNotEmpty() || portRules
                                     val apps =
                                         if (portRules) emptySet()
                                         else conf[exclusions].orEmpty() - restricted
@@ -335,7 +344,8 @@ class Shield : VpnService() {
                                     val next =
                                         listOf(
                                             apps,
-                                            restricted,
+                                            uids,
+                                            excludedDnsOnly,
                                             needRelay,
                                             if (needRelay) net else null,
                                         )
@@ -354,15 +364,6 @@ class Shield : VpnService() {
                                         )
                                     logEnabled = conf[logging] == true
                                     if (route != next) {
-                                        val uids =
-                                            restricted
-                                                .mapNotNull {
-                                                    runCatching {
-                                                            packageManager.getPackageUid(it, 0)
-                                                        }
-                                                        .getOrNull()
-                                                }
-                                                .toSet()
                                         val dnsBypassUids =
                                             excludedDnsOnly
                                                 .mapNotNull {

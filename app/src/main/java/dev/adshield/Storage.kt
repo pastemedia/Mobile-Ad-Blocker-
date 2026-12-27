@@ -61,6 +61,14 @@ abstract class Stats {
 
     @Query("SELECT * FROM AppCount ORDER BY count DESC") abstract fun totals(): Flow<List<AppCount>>
 
+    @Query("SELECT app FROM AppCount") abstract suspend fun trackedApps(): List<String>
+
+    @Query("DELETE FROM AppCount WHERE app IN (:apps)")
+    abstract suspend fun deleteApps(apps: List<String>)
+
+    @Query("DELETE FROM Hit WHERE app IN (:apps)")
+    abstract suspend fun deleteHitsForApps(apps: List<String>)
+
     @Insert(onConflict = OnConflictStrategy.IGNORE) abstract suspend fun createApp(row: AppCount)
 
     @Query("UPDATE AppCount SET count=count+:delta WHERE app=:app")
@@ -217,10 +225,35 @@ abstract class History : RoomDatabase() {
             StatsBatcher.flushNow(c)
             val db = database(c)
             db.stats().prune(Long.MAX_VALUE)
+            compactAndOptimize(c)
+        }
+
+        suspend fun pruneUninstalledApps(c: Context, installedPackages: Set<String>): Int {
+            val appCtx = c.applicationContext
+            if (!appCtx.getDatabasePath("history").exists()) return 0
+            StatsBatcher.flushNow(appCtx)
+            val stats = get(appCtx)
+            val stale =
+                stats
+                    .trackedApps()
+                    .filter { it != "Unattributed" && it != appCtx.packageName && it !in installedPackages }
+            if (stale.isNotEmpty()) {
+                stale.chunked(200).forEach { chunk ->
+                    stats.deleteApps(chunk)
+                    stats.deleteHitsForApps(chunk)
+                }
+            }
+            return stale.size
+        }
+
+        fun compactAndOptimize(c: Context) {
+            val appCtx = c.applicationContext
+            if (!appCtx.getDatabasePath("history").exists()) return
             runCatching {
-                val sql = db.openHelper.writableDatabase
+                val sql = database(appCtx).openHelper.writableDatabase
                 sql.query("PRAGMA wal_checkpoint(TRUNCATE)").close()
-                sql.execSQL("VACUUM")
+                sql.query("PRAGMA optimize").close()
+                android.database.sqlite.SQLiteDatabase.releaseMemory()
             }
         }
     }

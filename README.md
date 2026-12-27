@@ -1,6 +1,6 @@
-# AdShield 2.2.0 for Android
+# AdShield 2.2.1 for Android
 
-[Download AdShield 2.2.0 for Android](https://github.com/pastemedia/Mobile-Ad-Blocker-/releases/download/v2.2.0/AdShield.apk) · [Release notes](https://github.com/pastemedia/Mobile-Ad-Blocker-/releases/tag/v2.2.0)
+[Download AdShield 2.2.1 for Android](https://github.com/pastemedia/Mobile-Ad-Blocker-/releases/download/v2.2.1/AdShield.apk) · [Release notes](https://github.com/pastemedia/Mobile-Ad-Blocker-/releases/tag/v2.2.1)
 
 ## Browsing & security protection
 
@@ -14,7 +14,7 @@ AdShield runs on Android 10 and newer with a local VPN and 100% on-device scanni
 
 ## Install or update
 
-1. Open **AdShield.apk** on your phone. Allow installation from the app opening the file if Android asks. Existing v2.1.2 users can install v2.2.0 directly in place with the same signing identity. Users upgrading from v1.0–v2.1.1 should export their rules under **Settings → Backup & restore**, uninstall the older build once, install v2.2.0, and restore the backup.
+1. Open **AdShield.apk** on your phone. Allow installation from the app opening the file if Android asks. Existing v2.1.2+ users can install v2.2.1 directly in place with the same signing identity. Users upgrading from v1.0–v2.1.1 should export their rules under **Settings → Backup & restore**, uninstall the older build once, install v2.2.1, and restore the backup.
 2. Tap the shield and grant Android’s VPN permission. Only one VPN can run at a time. The green shield indicates DNS filtering is active.
 3. Start with **Balanced**. If a game needs ads for rewards, use **Gaming mode → Reward pause** before requesting the video. A pause affects DNS filtering for all apps while firewall rules remain active.
 
@@ -22,14 +22,14 @@ AdShield runs on Android 10 and newer with a local VPN and 100% on-device scanni
 
 | Where | What you can do |
 |---|---|
-| Home | Start or stop protection, pause for 5, 15 or 30 minutes, enable Gaming mode for the Pro list and a one-minute reward pause, or jump straight to Download Sandbox, Malware Scan, Phishing Check, and Cache Cleanup. |
+| Home | Start or stop protection, pause for 5, 15 or 30 minutes, enable Gaming mode for the Pro list and a one-minute reward pause, or jump straight to Download Sandbox, Malware Scan, Phishing Check, and System Cleanup. |
 | Firewall | Block Wi-Fi, Mobile, or all network access per app (including internet-capable system apps), enforce **Strict DNS** (drop external port 53/853 and public DoH/DoQ resolver IP bypasses), or **Block exploit & lateral ports** (Telnet 23, RPC/NetBIOS 135–139, SMB 445, wireless ADB 5555). |
 | Security → Sandbox | Quarantine files downloaded in Browse or imported/shared from any app (including Google Drive and cloud SAF providers), inspect SHA-256, magic-byte/polyglot spoofing, archive Zip-Slip/Zip-Bomb risks, PDF `/JavaScript`/`/Launch` triggers, and embedded C2/phishing URLs, then **Release to Downloads** and **Open file** directly, or delete threats. Includes a 1-tap **Test EICAR** self-test. |
 | Security → Malware scan | Audit installed apps offline for banking-overlay trojan combos, stalkerware hidden-boot agents, system namespace masquerading, and debug certificates, or scan standalone APK/PDF/Office/archive files. Cut off network access in 1 tap via Firewall. |
 | Security → Phishing | Manage the 125k+ Threat Intelligence DNS feed and Browse heuristic guard, or paste/share suspicious links and SMS messages via Android's Share Sheet to inspect them (sorted highest-risk first) without opening a browser. |
-| Security → Cleanup | Non-destructively reclaim app update/temp cache, Browse HTTP/script cache (keeping site logins intact unless you opt into clearing cookies), orphaned staging files, and previewed `.crdownload`/`.part`/`.tmp`/`Thumbs.db`/`.DS_Store` junk in a user-chosen folder. |
+| Security → Cleanup | Non-destructively clean system & app update remains (superseded/installed update APKs, interrupted OTA staging files, shader/code caches), uninstalled-app remains (ghost firewall/DNS rules, orphaned package folders, skeleton directories), app & Browse caches (keeping logins intact unless opted in), SQLite WAL bloat, and previewed `.crdownload`/`.part`/`.tmp`/crash-dump clutter. |
 | Activity | Opt into local blocked-domain history with app attribution, search by domain or app, and allow or undo individual domain rules. |
-| Settings | Configure Light/Balanced/Aggressive filtering, Cloudflare IPv4/IPv6 DoH or pooled DoT, daily DNS schedules, custom domain rules, JSON backup & restore, and signature-verified GitHub APK update checks (**AdShield 2.2.0**). |
+| Settings | Configure Light/Balanced/Aggressive filtering, Cloudflare IPv4/IPv6 DoH or pooled DoT, daily DNS schedules, custom domain rules, JSON backup & restore, and signature-verified GitHub APK update checks (**AdShield 2.2.1**). |
 
 The Quick Settings tile reflects active, paused and scheduled states and stops protection when tapped while running. Optional reboot recovery requires prior VPN consent and a running session before restart. Daily list updates default to unmetered Wi-Fi with HTTP `ETag` / `If-Modified-Since` (`304 Not Modified`) delta checks and `gzip` transfer so unchanged feeds download zero bytes. Failed validation keeps that feed’s previous file.
 

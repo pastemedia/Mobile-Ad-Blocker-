@@ -413,4 +413,200 @@ class SecurityTest {
             dir.deleteRecursively()
         }
     }
+
+    private fun buildTestAxml(pkg: String, versionCode: Int, versionName: String): ByteArray {
+        val poolStrings = listOf("manifest", "package", "versionCode", "versionName", pkg, versionName)
+        val encodedStrings =
+            poolStrings.map { s ->
+                val utf16 = s.toByteArray(Charsets.UTF_16LE)
+                java.nio.ByteBuffer.allocate(2 + utf16.size + 2)
+                    .order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                    .putShort(s.length.toShort())
+                    .put(utf16)
+                    .putShort(0)
+                    .array()
+            }
+        val offsets = IntArray(encodedStrings.size)
+        var dataLen = 0
+        for (i in encodedStrings.indices) {
+            offsets[i] = dataLen
+            dataLen += encodedStrings[i].size
+        }
+        val paddedDataLen = (dataLen + 3) and -4
+        val poolChunkSize = 28 + offsets.size * 4 + paddedDataLen
+        // Resource map covers indices 0..3; index 2 -> 0x0101021b (versionCode), index 3 -> 0x0101021c (versionName)
+        val resMapChunkSize = 8 + 4 * 4
+        // Start element <manifest> with 3 attributes (20 bytes each): header(16) + extHeader(20) + 3*20 = 96
+        val startElemChunkSize = 16 + 20 + 3 * 20
+        val totalSize = 8 + poolChunkSize + resMapChunkSize + startElemChunkSize
+
+        val buf =
+            java.nio.ByteBuffer.allocate(totalSize).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        // RES_XML_TYPE
+        buf.putShort(0x0003)
+        buf.putShort(8)
+        buf.putInt(totalSize)
+
+        // RES_STRING_POOL_TYPE
+        buf.putShort(0x0001)
+        buf.putShort(28)
+        buf.putInt(poolChunkSize)
+        buf.putInt(poolStrings.size)
+        buf.putInt(0)
+        buf.putInt(0) // UTF-16LE
+        buf.putInt(28 + offsets.size * 4)
+        buf.putInt(0)
+        for (off in offsets) buf.putInt(off)
+        for (bytes in encodedStrings) buf.put(bytes)
+        repeat(paddedDataLen - dataLen) { buf.put(0) }
+
+        // RES_XML_RESOURCE_MAP_TYPE
+        buf.putShort(0x0180)
+        buf.putShort(8)
+        buf.putInt(resMapChunkSize)
+        buf.putInt(0)
+        buf.putInt(0)
+        buf.putInt(0x0101021b)
+        buf.putInt(0x0101021c)
+
+        // RES_XML_START_ELEMENT_TYPE (<manifest>)
+        buf.putShort(0x0102)
+        buf.putShort(16)
+        buf.putInt(startElemChunkSize)
+        buf.putInt(1) // lineNumber
+        buf.putInt(-1) // comment
+        buf.putInt(-1) // ns
+        buf.putInt(0) // name = "manifest"
+        buf.putShort(20) // attrStart
+        buf.putShort(20) // attrSize
+        buf.putShort(3) // attrCount
+        buf.putShort(0)
+        buf.putShort(0)
+        buf.putShort(0)
+
+        // Attr 0: package="com.example.updater" (str idx 4)
+        buf.putInt(-1)
+        buf.putInt(1) // "package"
+        buf.putInt(4) // rawValue = pkg
+        buf.putShort(8)
+        buf.put(0)
+        buf.put(0x03) // TYPE_STRING
+        buf.putInt(4)
+
+        // Attr 1: android:versionCode = versionCode
+        buf.putInt(-1)
+        buf.putInt(2) // "versionCode" (resId 0x0101021b)
+        buf.putInt(-1)
+        buf.putShort(8)
+        buf.put(0)
+        buf.put(0x10) // TYPE_INT_DEC
+        buf.putInt(versionCode)
+
+        // Attr 2: android:versionName = versionName (str idx 5)
+        buf.putInt(-1)
+        buf.putInt(3) // "versionName" (resId 0x0101021c)
+        buf.putInt(5)
+        buf.putShort(8)
+        buf.put(0)
+        buf.put(0x03) // TYPE_STRING
+        buf.putInt(5)
+
+        return buf.array()
+    }
+
+    @Test
+    fun systemUpdateAndUninstallRemainsClassification() {
+        // 1. Streaming binary AXML APK manifest extraction
+        val apkBytes =
+            ByteArrayOutputStream().also { baos ->
+                ZipOutputStream(baos).use { zos ->
+                    zos.putNextEntry(ZipEntry("AndroidManifest.xml"))
+                    zos.write(buildTestAxml("com.example.updater", 42, "3.1.0"))
+                    zos.closeEntry()
+                }
+            }.toByteArray()
+        val parsed = extractApkManifestFromStream(apkBytes.inputStream())
+        assertNotNull(parsed)
+        assertEquals("com.example.updater", parsed!!.packageName)
+        assertEquals(42L, parsed.versionCode)
+        assertEquals("3.1.0", parsed.versionName)
+
+        // 2. Superseded update APK vs newer pending APK vs uninstalled app APK
+        val installed = mapOf("com.example.updater" to 42L)
+        val sameVer = classifyApkRemain(parsed, installed, ageMinutes = 120L)
+        assertNotNull(sameVer)
+        assertEquals(RemainsKind.Update, sameVer!!.third)
+        assertTrue(sameVer.second) // Auto-selected safe update remain
+
+        val olderVer =
+            classifyApkRemain(parsed.copy(versionCode = 39L, versionName = "3.0.0"), installed, 120L)
+        assertNotNull(olderVer)
+        assertEquals(RemainsKind.Update, olderVer!!.third)
+        assertTrue(olderVer.second)
+
+        // Pending NEWER update (v43 > installed v42) must NEVER be flagged for deletion!
+        assertNull(
+            classifyApkRemain(parsed.copy(versionCode = 43L, versionName = "3.2.0"), installed, 120L)
+        )
+
+        // Uninstalled app's leftover APK (>24h old) -> flagged for Review (unchecked by default)
+        val uninstalledApk = classifyApkRemain(parsed, emptyMap(), ageMinutes = 2000L)
+        assertNotNull(uninstalledApk)
+        assertEquals(RemainsKind.Uninstall, uninstalledApk!!.third)
+        assertFalse(uninstalledApk.second)
+
+        // 3. System / OTA update remains vs normal ZIPs
+        val now = 1_700_000_000_000L
+        val twoHoursAgo = now - 2 * 3600_000L
+        val tenDaysAgo = now - 10L * 24 * 3600_000L
+
+        val partialOta = classifyRemainOrSafeJunk("pixel_ota_update.zip.part", 40_000_000L, twoHoursAgo, now)
+        assertEquals(RemainsKind.Update, partialOta?.third)
+        assertEquals(true, partialOta?.second)
+
+        val otaStaging = classifyRemainOrSafeJunk("payload_properties.txt", 256L, twoHoursAgo, now)
+        assertEquals(RemainsKind.Update, otaStaging?.third)
+        assertEquals(true, otaStaging?.second)
+
+        val oldFullOta = classifyRemainOrSafeJunk("lineage-incremental_ota-2026.zip", 850_000_000L, tenDaysAgo, now)
+        assertEquals(RemainsKind.Update, oldFullOta?.third)
+        assertEquals(false, oldFullOta?.second) // Unchecked by default for user review
+
+        assertNull(classifyRemainOrSafeJunk("vacation_photos_2026.zip", 850_000_000L, tenDaysAgo, now))
+
+        // 4. Uninstalled app package folders vs installed app folders & non-cache user content
+        val installedLower = setOf("com.whatsapp", "org.telegram.messenger")
+        assertNull(
+            classifyUninstalledPackageFolder(
+                folderName = "com.whatsapp",
+                installedLowerPackages = installedLower,
+                ageMinutes = 5000L,
+                fileCount = 0,
+                allFilesDisposableCache = true,
+            )
+        )
+
+        val uninstalledCacheDir =
+            classifyUninstalledPackageFolder(
+                folderName = "com.oldgame.studio",
+                installedLowerPackages = installedLower,
+                ageMinutes = 3000L,
+                fileCount = 4,
+                allFilesDisposableCache = true,
+            )
+        assertEquals(RemainsKind.Uninstall, uninstalledCacheDir?.third)
+        assertEquals(true, uninstalledCacheDir?.second)
+
+        // Uninstalled folder containing non-cache files must stay UNCHECKED by default!
+        val uninstalledWithUserFiles =
+            classifyUninstalledPackageFolder(
+                folderName = "com.oldeditor.exports",
+                installedLowerPackages = installedLower,
+                ageMinutes = 3000L,
+                fileCount = 3,
+                allFilesDisposableCache = false,
+            )
+        assertEquals(RemainsKind.Uninstall, uninstalledWithUserFiles?.third)
+        assertEquals(false, uninstalledWithUserFiles?.second)
+    }
 }

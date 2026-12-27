@@ -973,7 +973,15 @@ private fun CleanupSection() {
     val scope = rememberCoroutineScope()
     var categories by remember { mutableStateOf<List<CacheCategory>>(emptyList()) }
     var selectedKeys by rememberSaveable {
-        mutableStateOf(setOf("app_cache", "web_cache", "temp_orphans"))
+        mutableStateOf(
+            setOf(
+                "update_remains",
+                "uninstall_remains",
+                "app_cache",
+                "web_cache",
+                "temp_orphans",
+            )
+        )
     }
     var busyInternal by remember { mutableStateOf(false) }
 
@@ -994,11 +1002,15 @@ private fun CleanupSection() {
             }
         }
 
-    val selectedInternalBytes =
-        categories.filter { it.key in selectedKeys }.sumOf { it.bytes }
-    val prunesHistory = "temp_orphans" in selectedKeys
+    val selectedCats = categories.filter { it.key in selectedKeys }
+    val selectedInternalBytes = selectedCats.sumOf { it.bytes }
+    val selectedGhostApps = selectedCats.sumOf { it.itemCount }
+    val runsDbOrRamOptimize =
+        "uninstall_remains" in selectedKeys || "temp_orphans" in selectedKeys
     val canCleanInternal =
-        selectedKeys.isNotEmpty() && !busyInternal && (selectedInternalBytes > 0L || prunesHistory)
+        selectedKeys.isNotEmpty() &&
+            !busyInternal &&
+            (selectedInternalBytes > 0L || selectedGhostApps > 0 || runsDbOrRamOptimize)
 
     LazyColumn(
         Modifier.fillMaxSize(),
@@ -1007,12 +1019,13 @@ private fun CleanupSection() {
     ) {
         item {
             Panel {
-                Title("Non-destructive cache & junk cleanup")
+                Title("System update, uninstall & cache optimization")
                 Hint(
-                    "Safely reclaims temporary cache and abandoned staging files without touching your custom domain rules, firewall rules, active blocklists, photos, or documents."
+                    "Non-destructively removes superseded update packages, ghost rules & stats left by uninstalled apps, compiled shader/script leftovers, and temporary caches while compacting SQLite and idle RAM."
                 )
                 for (cat in categories) {
                     val checked = cat.key in selectedKeys
+                    val metric = cat.badge ?: formatBytes(cat.bytes)
                     Row(
                         Modifier.fillMaxWidth()
                             .clip(RoundedCornerShape(10.dp))
@@ -1032,7 +1045,7 @@ private fun CleanupSection() {
                         Spacer(Modifier.width(10.dp))
                         Column(Modifier.weight(1f)) {
                             Text(
-                                "${cat.title} • ${formatBytes(cat.bytes)}",
+                                "${cat.title} • $metric",
                                 fontWeight = FontWeight.Medium,
                             )
                             Hint(cat.description)
@@ -1047,12 +1060,21 @@ private fun CleanupSection() {
                         onClick = {
                             busyInternal = true
                             scope.launch {
-                                val freed = cleanAppCaches(c, selectedKeys)
+                                val summary = cleanAppCaches(c, selectedKeys)
                                 refreshInternal()
                                 busyInternal = false
+                                val parts = buildList {
+                                    if (summary.freedBytes > 0L) {
+                                        add("freed ${formatBytes(summary.freedBytes)}")
+                                    }
+                                    if (summary.prunedGhostApps > 0) {
+                                        add("removed ${summary.prunedGhostApps} uninstalled app remain(s)")
+                                    }
+                                }
                                 val msg =
-                                    if (freed > 0L) "Cleaned ${formatBytes(freed)} safely"
-                                    else "Caches verified clean & expired logs pruned"
+                                    if (parts.isNotEmpty())
+                                        "Optimized: " + parts.joinToString(" & ")
+                                    else "Storage, database & memory optimized"
                                 Toast.makeText(c, msg, Toast.LENGTH_LONG).show()
                             }
                         },
@@ -1060,11 +1082,15 @@ private fun CleanupSection() {
                     ) {
                         Text(
                             when {
-                                busyInternal -> "Cleaning…"
+                                busyInternal -> "Optimizing…"
+                                selectedInternalBytes > 0L && selectedGhostApps > 0 ->
+                                    "Clean & optimize (${formatBytes(selectedInternalBytes)} + $selectedGhostApps ghost)"
                                 selectedInternalBytes > 0L ->
-                                    "Clean selected (${formatBytes(selectedInternalBytes)})"
-                                prunesHistory -> "Prune expired logs"
-                                else -> "Caches clean (0 B)"
+                                    "Clean & optimize (${formatBytes(selectedInternalBytes)})"
+                                selectedGhostApps > 0 ->
+                                    "Clean $selectedGhostApps uninstalled app remain(s)"
+                                runsDbOrRamOptimize -> "Optimize DB & RAM"
+                                else -> "All clean (0 B)"
                             }
                         )
                     }
@@ -1081,15 +1107,15 @@ private fun CleanupSection() {
 
         item {
             Panel {
-                Title("Shared folder safe junk scan")
+                Title("Storage update, APK & uninstall remains scan")
                 Hint(
-                    "Pick a folder (such as Downloads) to check only for incomplete .crdownload/.part stubs, 0-byte .tmp files, and OS thumbnail clutter (Thumbs.db, .DS_Store). Every item is previewed before removal."
+                    "Pick Downloads or a shared folder to find already-installed / superseded update APKs, Android OTA update leftovers, orphaned folders from uninstalled apps, crash dumps, and abandoned .crdownload/.part/.tmp files. Items needing review stay unchecked by default."
                 )
                 FilledTonalButton(
                     onClick = { folderPicker.launch(null) },
                     enabled = !scanningFolder,
                 ) {
-                    Text(if (scanningFolder) "Scanning folder…" else "Choose folder to scan")
+                    Text(if (scanningFolder) "Scanning storage…" else "Scan folder for remains")
                 }
                 if (scanningFolder) LinearProgressIndicator(Modifier.fillMaxWidth())
 
@@ -1097,37 +1123,65 @@ private fun CleanupSection() {
                     val items = scan.items
                     if (scan.capReached) {
                         Hint(
-                            "Scanned first ${scan.scannedCount} files (safety cap reached so large folders stay responsive)."
+                            "Scanned first ${scan.scannedCount} entries (safety cap reached so large folders stay responsive)."
                         )
                     }
                     if (items.isEmpty()) {
-                        Hint("No disposable temporary junk or partial stubs found in that folder.")
+                        Hint(
+                            "No update remains, uninstalled-app folders, or disposable temporary junk found in that folder."
+                        )
                     } else {
                         val allKeys = remember(items) { items.map { it.uri.toString() }.toSet() }
+                        val safeKeys =
+                            remember(items) {
+                                items
+                                    .filter { it.defaultSelected }
+                                    .map { it.uri.toString() }
+                                    .toSet()
+                            }
                         val allSelected = selectedFolderUris.size == allKeys.size
                         val picked = items.filter { it.uri.toString() in selectedFolderUris }
                         val pickedBytes = picked.sumOf { it.sizeBytes }
+                        val updateCount = items.count { it.kind == RemainsKind.Update }
+                        val uninstallCount = items.count { it.kind == RemainsKind.Uninstall }
+                        val junkCount = items.count { it.kind == RemainsKind.Junk }
+
                         HorizontalDivider()
+                        Text(
+                            "Found ${items.size} remain(s): $updateCount update • $uninstallCount uninstall • $junkCount cache/temp",
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        )
                         Row(
-                            Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
+                            Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Text(
-                                "Found ${items.size} disposable item(s)",
-                                fontWeight = FontWeight.SemiBold,
-                            )
+                            OutlinedButton({
+                                SecuritySessionStore.updateSelectedFolderUris(safeKeys)
+                            }) {
+                                Text("Safe only (${safeKeys.size})")
+                            }
                             TextButton({
                                 SecuritySessionStore.updateSelectedFolderUris(
                                     if (allSelected) emptySet() else allKeys
                                 )
                             }) {
-                                Text(if (allSelected) "Clear selection" else "Select all")
+                                Text(if (allSelected) "Clear all" else "Select all (${allKeys.size})")
                             }
                         }
                         for (item in items) {
                             val key = item.uri.toString()
                             val checked = key in selectedFolderUris
+                            val tagColor =
+                                when (item.kind) {
+                                    RemainsKind.Update -> MaterialTheme.colorScheme.primary
+                                    RemainsKind.Uninstall ->
+                                        riskColor(
+                                            if (item.defaultSelected) RiskLevel.Clean
+                                            else RiskLevel.Medium
+                                        )
+                                    RemainsKind.Junk -> LocalContentColor.current.copy(alpha = 0.8f)
+                                }
                             Row(
                                 Modifier.fillMaxWidth()
                                     .clip(RoundedCornerShape(10.dp))
@@ -1147,8 +1201,15 @@ private fun CleanupSection() {
                                 Checkbox(checked = checked, onCheckedChange = null)
                                 Spacer(Modifier.width(10.dp))
                                 Column(Modifier.weight(1f)) {
-                                    Text("${item.name} (${formatBytes(item.sizeBytes)})")
-                                    Hint(item.reason)
+                                    Text(
+                                        "${item.name} (${formatBytes(item.sizeBytes)})",
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                    Text(
+                                        "${item.kind.label} • ${item.reason}",
+                                        fontSize = 13.sp,
+                                        color = tagColor,
+                                    )
                                 }
                             }
                         }
@@ -1160,7 +1221,7 @@ private fun CleanupSection() {
                                     SecuritySessionStore.removeFolderJunkItems(removedUris)
                                     Toast.makeText(
                                             c,
-                                            "Removed $deletedCount item(s) (${formatBytes(freed)})",
+                                            "Removed $deletedCount remain(s) (${formatBytes(freed)})",
                                             Toast.LENGTH_LONG,
                                         )
                                         .show()
@@ -1169,7 +1230,7 @@ private fun CleanupSection() {
                             enabled = picked.isNotEmpty(),
                         ) {
                             Text(
-                                "Remove ${picked.size} item(s) (${formatBytes(pickedBytes)})"
+                                "Clean ${picked.size} item(s) (${formatBytes(pickedBytes)})"
                             )
                         }
                     }
