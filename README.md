@@ -14,7 +14,7 @@ AdShield filters ad and tracker domains on Android 10 and newer. It runs a local
 
 ## Install or update
 
-1. Open **AdShield.apk** on your phone. Allow installation from the app opening the file if Android asks. Existing users of the GitHub v1.0, v2.0, v2.1 or v2.1.1 release can install over that version with the same signing identity. Keep the existing app installed to retain its settings and history.
+1. Open **AdShield.apk** on your phone. Allow installation from the app opening the file if Android asks. Because v2.1.2 uses a new release signing key, users upgrading from v1.0–v2.1.1 should export their rules under **Settings → Backup & restore**, uninstall the older build once, install v2.1.2, and restore the backup.
 2. Tap the shield and grant Android’s VPN permission. Only one VPN can run at a time. The green shield indicates DNS filtering is active.
 3. Start with **Balanced**. If a game needs ads for rewards, use **Gaming mode → Reward pause** before requesting the video. A pause affects DNS filtering for all apps. A game may need to retry or restart to load ads.
 
