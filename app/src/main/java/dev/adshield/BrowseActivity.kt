@@ -1,10 +1,12 @@
 package dev.adshield
 
 import android.annotation.SuppressLint
+import android.content.Intent
 import android.graphics.Bitmap
 import android.os.Bundle
 import android.view.ViewGroup
 import android.webkit.*
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -33,6 +35,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.datastore.preferences.core.emptyPreferences
 import java.io.ByteArrayInputStream
+import java.io.File
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 
@@ -41,13 +44,18 @@ class BrowseActivity : ComponentActivity() {
     private var address by mutableStateOf("")
     private var origin by mutableStateOf("")
     private var notice by mutableStateOf("")
+    private var sandboxBanner by mutableStateOf<String?>(null)
+    private var phishingBlock by mutableStateOf<PhishingAssessment?>(null)
     private var busy by mutableStateOf(false)
     private var requestUrl by mutableStateOf<String?>(null)
     private var enabledTab by mutableStateOf(true)
     private var restoredWebState: Bundle? = null
+    private val bypassedPhishingHosts = HashSet<String>()
     private val hits = MutableStateFlow(0)
     private val filters = MutableStateFlow<Filter?>(null)
+    private val threatFilters = MutableStateFlow<Filter?>(null)
     @Volatile private var filtering = true
+    @Volatile private var phishingGuardOn = true
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -69,6 +77,10 @@ class BrowseActivity : ComponentActivity() {
             var attempt by rememberSaveable { mutableIntStateOf(0) }
             val stage = browseStage(requestUrl, ready != null, browser != null, failure != null)
 
+            LaunchedEffect(conf[phishingGuard]) {
+                phishingGuardOn = conf[phishingGuard] != false
+            }
+
             // The initial screen never depends on the WebView provider or disk I/O.
             LaunchedEffect(requestUrl != null, attempt) {
                 if (requestUrl == null) return@LaunchedEffect
@@ -77,12 +89,22 @@ class BrowseActivity : ComponentActivity() {
                         prefs.data.collect { p ->
                             val lists = cachedLists((p[refreshed] ?: 0L) to p.lists())
                             filters.value = Filter(lists, p[allowed].orEmpty(), p.blockRules())
+                            val threatFile = File(filesDir, "threat.txt")
+                            val threatSet =
+                                if (threatFile.exists())
+                                    runCatching { Filter.parse(threatFile.inputStream()) }
+                                        .getOrNull()
+                                else null
+                            val threatEntries =
+                                threatSet ?: Filter.parse(assets.open("threat.txt"))
+                            threatFilters.value =
+                                Filter(threatEntries, p[allowed].orEmpty(), p[denied].orEmpty())
                         }
                     }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    failure = "Couldn’t load the ad filters. Try again."
+                    failure = "Couldn’t load the ad and phishing filters. Try again."
                 }
             }
             LaunchedEffect(stage, attempt) {
@@ -105,6 +127,9 @@ class BrowseActivity : ComponentActivity() {
             fun home() {
                 requestUrl = null
                 restoredWebState = null
+                phishingBlock = null
+                sandboxBanner = null
+                bypassedPhishingHosts.clear()
                 destroyBrowser()
                 filters.value = null
                 notice = ""
@@ -116,6 +141,15 @@ class BrowseActivity : ComponentActivity() {
                 filtering = true
                 hits.value = 0
             }
+            fun checkPhishingBeforeLoad(url: String): Boolean {
+                if (!phishingGuardOn) return false
+                val verdict = assessPhishing(url, threatFilters.value)
+                if (verdict.blockedByDefault && verdict.host !in bypassedPhishingHosts) {
+                    phishingBlock = verdict
+                    return true
+                }
+                return false
+            }
             fun go(text: String) {
                 val url = destination(text)
                 if (url == null) {
@@ -124,12 +158,22 @@ class BrowseActivity : ComponentActivity() {
                 }
                 focus.clearFocus()
                 notice = ""
+                phishingBlock = null
                 address = url
+                if (checkPhishingBeforeLoad(url)) return
                 browser?.loadUrl(url) ?: run { requestUrl = url }
+            }
+            fun openSandboxTab() {
+                startActivity(
+                    Intent(this@BrowseActivity, MainActivity::class.java)
+                        .putExtra("openTab", 2)
+                        .putExtra("openSection", 0)
+                )
             }
             BackHandler {
                 val v = browser
                 when {
+                    phishingBlock != null -> phishingBlock = null
                     v != null && v.canGoBack() -> v.goBack()
                     requestUrl != null -> home()
                     else -> finish()
@@ -170,7 +214,80 @@ class BrowseActivity : ComponentActivity() {
                                 TextButton({ go(address) }) { Text("Go") }
                             } else Text("AdShield Browse", fontWeight = FontWeight.SemiBold)
                         }
-                        if (stage == BrowseStage.Start) {
+
+                        sandboxBanner?.let { msg ->
+                            Surface(
+                                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                shape = MaterialTheme.shapes.medium,
+                            ) {
+                                Row(
+                                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        msg,
+                                        Modifier.weight(1f),
+                                        fontSize = 13.sp,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    )
+                                    TextButton({ openSandboxTab() }) { Text("Open Sandbox") }
+                                    IconButton({ sandboxBanner = null }) {
+                                        Icon(Icons.Default.Clear, "Dismiss banner")
+                                    }
+                                }
+                            }
+                        }
+
+                        val activePhishing = phishingBlock
+                        if (activePhishing != null) {
+                            Column(
+                                Modifier.fillMaxWidth()
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(24.dp),
+                                verticalArrangement = Arrangement.spacedBy(14.dp),
+                            ) {
+                                Text(
+                                    "Phishing or malware threat blocked",
+                                    fontSize = 22.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                                Text(
+                                    "AdShield intercepted navigation to '${activePhishing.host.ifEmpty { activePhishing.input }}' before any data or credentials were sent.",
+                                )
+                                Panel {
+                                    Title("Why this page was blocked")
+                                    for (reason in activePhishing.reasons) {
+                                        Text("• $reason", color = MaterialTheme.colorScheme.error)
+                                    }
+                                }
+                                Button(
+                                    onClick = {
+                                        phishingBlock = null
+                                        if (browser == null) home()
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text("Back to safety")
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        val target = activePhishing.normalizedUrl
+                                        if (activePhishing.host.isNotEmpty()) {
+                                            bypassedPhishingHosts.add(activePhishing.host)
+                                        }
+                                        phishingBlock = null
+                                        if (target != null) {
+                                            browser?.loadUrl(target) ?: run { requestUrl = target }
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text("Proceed anyway (unsafe)")
+                                }
+                            }
+                        } else if (stage == BrowseStage.Start) {
                             Column(
                                 Modifier.fillMaxWidth()
                                     .verticalScroll(rememberScrollState())
@@ -225,7 +342,7 @@ class BrowseActivity : ComponentActivity() {
                                 ) {
                                     Text("Search or open")
                                 }
-                                Hint("Searches use DuckDuckGo. Websites open over HTTPS.")
+                                Hint("Searches use DuckDuckGo. Websites open over HTTPS with phishing & sandbox protection.")
                                 HorizontalDivider()
                                 Text(
                                     "Quick links",
@@ -241,8 +358,11 @@ class BrowseActivity : ComponentActivity() {
                                         Text(label)
                                     }
                                 }
+                                OutlinedButton({ openSandboxTab() }, Modifier.fillMaxWidth()) {
+                                    Text("View Download Sandbox")
+                                }
                                 Hint(
-                                    "Ad blocking starts with your first page. This tab works independently of the VPN. Sites can store cookies and local data."
+                                    "Ad blocking, anti-phishing checks, and sandboxed downloads work even when the VPN is off."
                                 )
                             }
                         } else if (stage != BrowseStage.Page) {
@@ -263,7 +383,7 @@ class BrowseActivity : ComponentActivity() {
                                 } else {
                                     LinearProgressIndicator(Modifier.fillMaxWidth())
                                     Text(
-                                        if (stage == BrowseStage.Preparing) "Preparing ad filters…"
+                                        if (stage == BrowseStage.Preparing) "Preparing ad & phishing shields…"
                                         else "Opening website…"
                                     )
                                 }
@@ -372,6 +492,41 @@ class BrowseActivity : ComponentActivity() {
                 displayZoomControls = false
             }
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
+            setDownloadListener { url, _, contentDisposition, mimeType, _ ->
+                if (!safeWebUrl(url)) {
+                    notice = "Blocked non-HTTPS file download."
+                    return@setDownloadListener
+                }
+                val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
+                sandboxBanner = "Quarantined '$fileName' — scanning in Sandbox…"
+                Toast.makeText(
+                        this@BrowseActivity,
+                        "Downloading '$fileName' to Sandbox for security scan…",
+                        Toast.LENGTH_SHORT,
+                    )
+                    .show()
+                appScope.launch {
+                    val result =
+                        SandboxStore.downloadToSandbox(
+                            applicationContext,
+                            url,
+                            fileName,
+                            mimeType,
+                        )
+                    withContext(Dispatchers.Main) {
+                        sandboxBanner =
+                            when (result.state) {
+                                SandboxState.Verified ->
+                                    "'${result.originalName}' scanned clean • Open Sandbox to release"
+                                SandboxState.Review ->
+                                    "'${result.originalName}' needs review in Sandbox before release"
+                                SandboxState.Blocked ->
+                                    "Threat blocked in '${result.originalName}' • Quarantined!"
+                                else -> "Download '${result.originalName}' could not be completed"
+                            }
+                    }
+                }
+            }
             webChromeClient = WebChromeClient()
             webViewClient =
                 object : WebViewClient() {
@@ -380,12 +535,38 @@ class BrowseActivity : ComponentActivity() {
                         request: WebResourceRequest,
                     ): Boolean {
                         if (!request.isForMainFrame) return request.url.scheme != "https"
-                        val bad = !safeWebUrl(request.url.toString())
-                        if (bad) notice = "Only HTTPS links can open in Browse."
-                        return bad
+                        val targetUrl = request.url.toString()
+                        val bad = !safeWebUrl(targetUrl)
+                        if (bad) {
+                            notice = "Only HTTPS links can open in Browse."
+                            return true
+                        }
+                        if (phishingGuardOn) {
+                            val verdict = assessPhishing(targetUrl, threatFilters.value)
+                            if (
+                                verdict.blockedByDefault &&
+                                    verdict.host !in bypassedPhishingHosts
+                            ) {
+                                phishingBlock = verdict
+                                return true
+                            }
+                        }
+                        return false
                     }
 
                     override fun onPageStarted(v: WebView, url: String, icon: Bitmap?) {
+                        if (phishingGuardOn) {
+                            val verdict = assessPhishing(url, threatFilters.value)
+                            if (
+                                verdict.blockedByDefault &&
+                                    verdict.host !in bypassedPhishingHosts
+                            ) {
+                                v.stopLoading()
+                                busy = false
+                                phishingBlock = verdict
+                                return
+                            }
+                        }
                         busy = true
                         notice = ""
                         hits.value = 0
@@ -406,15 +587,27 @@ class BrowseActivity : ComponentActivity() {
 
                     override fun onPageFinished(v: WebView, url: String) {
                         busy = false
+                        val host = android.net.Uri.parse(url).host.orEmpty()
                         if (
                             filtering &&
                                 v.url == url &&
                                 safeWebUrl(url) &&
-                                filters.value?.allowedHost(
-                                    android.net.Uri.parse(url).host.orEmpty()
-                                ) != true
-                        )
+                                filters.value?.allowedHost(host) != true
+                        ) {
                             v.evaluateJavascript(hideAds, null)
+                        }
+                        if (phishingGuardOn && v.url == url && safeWebUrl(url)) {
+                            val verdict = assessPhishing(url, threatFilters.value)
+                            if (verdict.level == RiskLevel.Medium) {
+                                v.evaluateJavascript(phishingDomProbeJs) { rawResult ->
+                                    val cleaned = rawResult?.trim('"').orEmpty()
+                                    if (cleaned.isNotEmpty()) {
+                                        notice =
+                                            "Phishing caution: Suspicious domain '$host' is requesting $cleaned details."
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     override fun onReceivedError(
@@ -432,9 +625,23 @@ class BrowseActivity : ComponentActivity() {
                         view: WebView,
                         r: WebResourceRequest,
                     ): WebResourceResponse? {
-                        if (!filtering) return null
                         val uri = r.url
                         val host = uri.host ?: return null
+                        if (phishingGuardOn && host !in bypassedPhishingHosts) {
+                            val tf = threatFilters.value
+                            if (tf != null && !tf.allowedHost(host) && tf.blocked(host)) {
+                                hits.update { it + 1 }
+                                return WebResourceResponse(
+                                    "text/plain",
+                                    "UTF-8",
+                                    403,
+                                    "Blocked",
+                                    mapOf("Cache-Control" to "no-store"),
+                                    ByteArrayInputStream(ByteArray(0)),
+                                )
+                            }
+                        }
+                        if (!filtering) return null
                         val f = filters.value ?: return null
                         val pageHost =
                             r.requestHeaders["Referer"]?.let {

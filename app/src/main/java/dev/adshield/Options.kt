@@ -7,6 +7,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 val webAds = booleanPreferencesKey("webAds")
+val phishingGuard = booleanPreferencesKey("phishingGuard")
+val blockRiskyPorts = booleanPreferencesKey("blockRiskyPorts")
+val strictDns = booleanPreferencesKey("strictDns")
 val profile = stringPreferencesKey("profile")
 val threats = booleanPreferencesKey("threats")
 val game = booleanPreferencesKey("game")
@@ -36,6 +39,9 @@ fun backup(p: Preferences): String =
         .apply {
             put("adshield", 2)
             put(webAds.name, p[webAds] ?: true)
+            put(phishingGuard.name, p[phishingGuard] ?: true)
+            put(blockRiskyPorts.name, p[blockRiskyPorts] ?: false)
+            put(strictDns.name, p[strictDns] ?: false)
             switches.forEach { put(it.name, p[it] ?: (it == updates || it == checkApk)) }
             collections.forEach { put(it.name, JSONArray(p[it].orEmpty().sorted())) }
             put(profile.name, p[profile] ?: "Balanced")
@@ -49,6 +55,11 @@ fun restore(json: String, p: MutablePreferences) {
     val o = JSONObject(json)
     require(o.get("adshield") == 2)
     p[webAds] = if (o.has(webAds.name)) o.get(webAds.name) as Boolean else true
+    p[phishingGuard] =
+        if (o.has(phishingGuard.name)) o.get(phishingGuard.name) as Boolean else true
+    p[blockRiskyPorts] =
+        if (o.has(blockRiskyPorts.name)) o.get(blockRiskyPorts.name) as Boolean else false
+    p[strictDns] = if (o.has(strictDns.name)) o.get(strictDns.name) as Boolean else false
     switches.forEach { p[it] = o.get(it.name) as Boolean }
     for (key in collections) {
         val a = o.getJSONArray(key.name)

@@ -1,35 +1,35 @@
-# AdShield 2.1.2 for Android
+# AdShield 2.2.0 for Android
 
-[Download AdShield 2.1.2 for Android](https://github.com/pastemedia/Mobile-Ad-Blocker-/releases/download/v2.1.2/AdShield.apk) · [Release notes](https://github.com/pastemedia/Mobile-Ad-Blocker-/releases/tag/v2.1.2)
+[Download AdShield 2.2.0 for Android](https://github.com/pastemedia/Mobile-Ad-Blocker-/releases/download/v2.2.0/AdShield.apk) · [Release notes](https://github.com/pastemedia/Mobile-Ad-Blocker-/releases/tag/v2.2.0)
 
-## Browsing protection
+## Browsing & security protection
 
-**Chrome, Firefox and other browsers** use AdShield's DNS protection when the VPN is running, Filter is on for the browser under Apps, and queries use Android's VPN resolver. Extra web ad domains are enabled by default under Settings → Filtering. Custom encrypted DNS in the browser or Android Private DNS may bypass that protection. A browser can still show empty ad spaces or ads served alongside content.
+**Chrome, Firefox and other browsers** use AdShield's DNS protection when the VPN is running, DNS filter is on for the browser under Firewall, and queries use Android's VPN resolver. Extra web ad domains are enabled by default under Settings → Filtering, and HaGeZi Threat Intelligence can be enabled under Security → Phishing to block 125,000+ malware and phishing domains across apps. Custom encrypted DNS in a browser or Android Private DNS may bypass filtering unless Strict DNS is enabled under Firewall.
 
-**Home → Browse with ad blocking** opens a native search screen without waiting for WebView or the blocklists. Enter a website address (HTTP addresses entered in the bar upgrade to HTTPS), search with DuckDuckGo (including `site:` or `define:` operators), or choose a shortcut. AdShield starts the filtered tab on your first request and preserves it across screen rotation. If initialization fails, tap Retry. Home returns to the search screen and ends the tab. The tab filters ad hosts, common ad scripts and resource paths, disables third-party cookies and hides common ad slots. The counter covers requests blocked on the current page, separate from VPN totals. Use **Allow site** to add or remove a persistent allow rule for the current domain, or tap the counter to pause blocking in the tab. Android Back navigates to the previous page.
+**Home → Browse with ad & phishing blocking** opens a native search screen without waiting for WebView or the blocklists. Enter a website address (HTTP addresses entered in the bar upgrade to HTTPS), search with DuckDuckGo (including `site:` or `define:` operators), or choose a shortcut. Browse intercepts deceptive phishing pages (Punycode homographs, brand-spoofing login lures, `@` credential tricks, raw-IP login prompts, and Threat Intelligence hosts) before credentials can be sent, and automatically routes HTTPS file downloads into the **Download Quarantine Sandbox** to be scanned before release to `Downloads/AdShield/`.
 
-Browse uses Android WebView inside the VPN-excluded AdShield process. It filters independently of VPN state, pauses, the schedule and encrypted resolver selection. Sites can save first-party cookies and local data. Search terms go to DuckDuckGo. The tab has no certificate interception or native JavaScript interface. It cannot remove all ads, including many sponsored posts and video ads. It does not change the layout of pages in other browsers.
+Browse uses Android WebView inside the VPN-excluded AdShield process. It filters independently of VPN state, pauses, the schedule and encrypted resolver selection. Sites can save first-party cookies and local data. Search terms go to DuckDuckGo. The tab has no certificate interception or native JavaScript interface.
 
-AdShield filters ad and tracker domains on Android 10 and newer. It runs a local VPN and needs no root access, subscription or account. This is a personal testing build. The network features still need validation on physical Android devices.
+AdShield runs on Android 10 and newer with a local VPN and 100% on-device scanning—no root access, cloud uploads, subscription or account.
 
 ## Install or update
 
-1. Open **AdShield.apk** on your phone. Allow installation from the app opening the file if Android asks. Because v2.1.2 uses a new release signing key, users upgrading from v1.0–v2.1.1 should export their rules under **Settings → Backup & restore**, uninstall the older build once, install v2.1.2, and restore the backup.
+1. Open **AdShield.apk** on your phone. Allow installation from the app opening the file if Android asks. Existing v2.1.2 users can install v2.2.0 directly in place with the same signing identity. Users upgrading from v1.0–v2.1.1 should export their rules under **Settings → Backup & restore**, uninstall the older build once, install v2.2.0, and restore the backup.
 2. Tap the shield and grant Android’s VPN permission. Only one VPN can run at a time. The green shield indicates DNS filtering is active.
-3. Start with **Balanced**. If a game needs ads for rewards, use **Gaming mode → Reward pause** before requesting the video. A pause affects DNS filtering for all apps. A game may need to retry or restart to load ads.
+3. Start with **Balanced**. If a game needs ads for rewards, use **Gaming mode → Reward pause** before requesting the video. A pause affects DNS filtering for all apps while firewall rules remain active.
 
 ## Controls
 
 | Where | What you can do |
 |---|---|
-| Home | Start or stop protection, pause for 5, 15 or 30 minutes, or enable Gaming mode for the Pro list and a one-minute reward pause with live countdown. Gaming mode applies across apps. |
-| Apps | Disable filtering for individual apps, filter by Modified or Most blocked, or toggle System apps to manage internet-capable background packages. Turn Wi-Fi or Mobile off for an app to block that connection while the VPN runs. Network restrictions take priority over exclusions. |
-| Activity | Opt into local blocked-domain history with app attribution, search by domain or app, and allow or undo individual domain rules. Turning off recording clears entries. Up to 500 entries are stored and the most recent 150 within 24 hours are shown. Android can defer cleanup. |
-| Settings → Filtering | Choose Light, Balanced or Aggressive for HaGeZi Light, Normal or Pro. Optionally add Threat Intelligence Mini for malware and phishing. Custom allow rules take priority and cover subdomains. |
-| Settings → DNS resolver | Use the system resolver or send allowed queries to Cloudflare over IPv4/IPv6 using DNS over HTTPS or pooled DNS over TLS. Encrypted modes fail the lookup if the chosen transport fails and warn on captive-portal Wi-Fi. |
-| Settings → Daily schedule | Pick local start and end times. Overnight ranges work. Equal times enable all-day filtering. Start the VPN once. DNS filtering follows the schedule while firewall rules remain active. Stopping the VPN disables both. |
-| Settings → Backup & restore | Export preferences, domain rules and app selections as plain JSON. Keep it private. Restore only trusted files. Logs, statistics, active state and recording consent are excluded. |
-| Settings → AdShield 2.1.2 | Check for stable GitHub releases. Automatic checks run daily on an unmetered network when battery permits. A newer APK is downloaded for SHA-256, package, version and signing certificate checks. Save and open it manually to install. |
+| Home | Start or stop protection, pause for 5, 15 or 30 minutes, enable Gaming mode for the Pro list and a one-minute reward pause, or jump straight to Download Sandbox, Malware Scan, Phishing Check, and Cache Cleanup. |
+| Firewall | Block Wi-Fi, Mobile, or all network access per app (including internet-capable system apps), enforce **Strict DNS** (drop external port 53/853 bypasses), or **Block exploit & lateral ports** (Telnet 23, RPC/NetBIOS 135–139, SMB 445, wireless ADB 5555). |
+| Security → Sandbox | Quarantine files downloaded in Browse or imported/shared from other apps, inspect SHA-256, magic-byte spoofing, archive Zip-Slip/Zip-Bomb risks, PDF `/JavaScript`/`/Launch` triggers, and embedded C2/phishing URLs, then **Release to Downloads** or delete threats. Includes a 1-tap **Test EICAR** self-test. |
+| Security → Malware scan | Audit installed apps offline for banking-overlay trojan combos, stalkerware hidden-boot agents, system namespace masquerading, and debug certificates, or scan standalone APK/PDF/archive files. Cut off network access in 1 tap via Firewall. |
+| Security → Phishing | Enable the 125k+ Threat Intelligence feed and Browse heuristic guard, or paste/share suspicious links and SMS messages via Android's Share Sheet to inspect them without opening a browser. |
+| Security → Cleanup | Non-destructively reclaim app update/temp cache, Browse HTTP/script cache (keeping site logins intact unless you opt into clearing cookies), orphaned staging files, and previewed `.crdownload`/`.part`/`.tmp`/`Thumbs.db`/`.DS_Store` junk in a user-chosen folder. |
+| Activity | Opt into local blocked-domain history with app attribution, search by domain or app, and allow or undo individual domain rules. |
+| Settings | Configure Light/Balanced/Aggressive filtering, Cloudflare IPv4/IPv6 DoH or pooled DoT, daily DNS schedules, custom domain rules, JSON backup & restore, and signature-verified GitHub APK update checks (**AdShield 2.2.0**). |
 
 The Quick Settings tile reflects active, paused and scheduled states and stops protection when tapped while running. Optional reboot recovery requires prior VPN consent and a running session before restart. Daily list updates refresh selected feeds. Failed validation keeps that feed’s previous file.
 

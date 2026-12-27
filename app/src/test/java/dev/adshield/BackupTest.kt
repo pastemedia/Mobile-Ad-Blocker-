@@ -18,6 +18,9 @@ class BackupTest {
                 enabled to true,
                 scheduleOn to true,
                 startAt to 1439,
+                phishingGuard to false,
+                blockRiskyPorts to true,
+                strictDns to true,
             )
         val dest = mutablePreferencesOf()
         restore(backup(p), dest)
@@ -25,6 +28,9 @@ class BackupTest {
         assertNull(dest[logging])
         assertNull(dest[enabled])
         assertEquals(p[noData], dest[noData])
+        assertEquals(false, dest[phishingGuard])
+        assertEquals(true, dest[blockRiskyPorts])
+        assertEquals(true, dest[strictDns])
     }
 
     @Test

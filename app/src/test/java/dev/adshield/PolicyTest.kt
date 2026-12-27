@@ -53,6 +53,23 @@ class PolicyTest {
         assertFalse(denyFlow(10021, setOf(10020), false))
         assertTrue(denyFlow(-1, setOf(10020), false))
         assertFalse(denyFlow(-1, setOf(10020), true))
+
+        fun mkFlow(dstIp: String, dstPort: Int, proto: Int = 6): FlowKey {
+            val b = ByteArray(28)
+            b[0] = 69
+            b.put(2, b.size)
+            b[9] = proto.toByte()
+            b.put(20, 54321)
+            b.put(22, dstPort)
+            java.net.InetAddress.getByName(dstIp).address.copyInto(b, 16)
+            return FlowKey.parse(b)!!
+        }
+        assertTrue(denyPacket(10050, emptySet(), mkFlow("198.51.100.5", 445), riskyPortBlock = true))
+        assertTrue(denyPacket(10050, emptySet(), mkFlow("198.51.100.5", 5555), riskyPortBlock = true))
+        assertFalse(denyPacket(10050, emptySet(), mkFlow("198.51.100.5", 443), riskyPortBlock = true))
+        assertTrue(denyPacket(10050, emptySet(), mkFlow("8.8.8.8", 53, 17), strictDnsBlock = true))
+        assertTrue(denyPacket(10050, emptySet(), mkFlow("1.1.1.1", 853, 6), strictDnsBlock = true))
+        assertFalse(denyPacket(10050, emptySet(), mkFlow("10.111.222.2", 53, 17), strictDnsBlock = true))
     }
 
     @Test

@@ -1,9 +1,9 @@
 package dev.adshield
 
-import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
@@ -18,7 +18,6 @@ import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.*
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -70,6 +69,10 @@ fun AdShieldTheme(content: @Composable () -> Unit) {
 }
 
 class MainActivity : ComponentActivity() {
+    private var requestedTab by mutableIntStateOf(-1)
+    private var requestedSecuritySection by mutableIntStateOf(-1)
+    private var sharedTextPayload by mutableStateOf<String?>(null)
+
     private val approval =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
             if (it.resultCode == RESULT_OK) command(START)
@@ -85,31 +88,93 @@ class MainActivity : ComponentActivity() {
         if (prompt != null) approval.launch(prompt) else command(START)
     }
 
+    private fun requestVpnWithPermission() {
+        if (
+            Build.VERSION.SDK_INT >= 33 &&
+                checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+                    PackageManager.PERMISSION_GRANTED
+        )
+            notifications.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+        else startVpn()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun consumeNavigationIntent(intent: Intent?) {
+        if (intent == null) return
+        val tabExtra = intent.getIntExtra("openTab", -1)
+        val secExtra = intent.getIntExtra("openSection", -1)
+        if (tabExtra in 0..4) {
+            requestedTab = tabExtra
+            requestedSecuritySection = secExtra
+            intent.removeExtra("openTab")
+            intent.removeExtra("openSection")
+        }
+        if (intent.action == Intent.ACTION_SEND) {
+            val type = intent.type.orEmpty()
+            val streamUri =
+                if (Build.VERSION.SDK_INT >= 33)
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                else intent.getParcelableExtra(Intent.EXTRA_STREAM)
+            val text = intent.getStringExtra(Intent.EXTRA_TEXT)
+            intent.action = null
+            if (streamUri != null) {
+                requestedTab = 2
+                requestedSecuritySection = 0
+                Toast.makeText(this, "Quarantining shared file in Sandbox…", Toast.LENGTH_SHORT)
+                    .show()
+                appScope.launch { SandboxStore.importUriToSandbox(applicationContext, streamUri) }
+            } else if (!text.isNullOrBlank() && type.startsWith("text/")) {
+                requestedTab = 2
+                requestedSecuritySection = 2
+                sharedTextPayload = text
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        consumeNavigationIntent(intent)
+    }
+
     override fun onCreate(saved: Bundle?) {
         super.onCreate(saved)
+        if (saved == null) consumeNavigationIntent(intent)
         enableEdgeToEdge()
         schedule(this)
         setContent {
             AdShieldTheme {
                 val conf by prefs.data.collectAsState(initial = emptyPreferences())
                 var page by rememberSaveable { mutableIntStateOf(0) }
-                val tabs = listOf("Home", "Apps", "Activity", "Settings")
-                val icons =
-                    listOf(
-                        Icons.Default.Home,
-                        Icons.AutoMirrored.Filled.List,
-                        Icons.Default.DateRange,
-                        Icons.Default.Settings,
-                    )
+                LaunchedEffect(requestedTab) {
+                    if (requestedTab in 0..4) {
+                        page = requestedTab
+                        requestedTab = -1
+                    }
+                }
+                val tabs = listOf("Home", "Firewall", "Security", "Activity", "Settings")
                 Scaffold(
                     bottomBar = {
                         NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
                             tabs.forEachIndexed { index, label ->
                                 NavigationBarItem(
-                                    page == index,
-                                    { page = index },
-                                    { Icon(icons[index], null) },
-                                    label = { Text(label) },
+                                    selected = page == index,
+                                    onClick = { page = index },
+                                    icon = {
+                                        when (index) {
+                                            0 -> Icon(Icons.Default.Home, null)
+                                            1 -> Icon(Icons.Default.Lock, null)
+                                            2 ->
+                                                Icon(
+                                                    painterResource(R.drawable.shield),
+                                                    null,
+                                                    Modifier.size(22.dp),
+                                                )
+                                            3 -> Icon(Icons.Default.DateRange, null)
+                                            else -> Icon(Icons.Default.Settings, null)
+                                        }
+                                    },
+                                    label = { Text(label, maxLines = 1) },
                                 )
                             }
                         }
@@ -135,21 +200,27 @@ class MainActivity : ComponentActivity() {
                         }
                         when (page) {
                             0 ->
-                                Home(conf) {
-                                    if (
-                                        Build.VERSION.SDK_INT >= 33 &&
-                                            checkSelfPermission(
-                                                android.Manifest.permission.POST_NOTIFICATIONS
-                                            ) != PackageManager.PERMISSION_GRANTED
-                                    )
-                                        notifications.launch(
-                                            android.Manifest.permission.POST_NOTIFICATIONS
-                                        )
-                                    else startVpn()
-                                }
-                            1 -> Apps(conf)
-                            2 -> ActivityLog(conf)
-                            3 -> Settings(conf)
+                                Home(
+                                    p = conf,
+                                    start = ::requestVpnWithPermission,
+                                    openSecurity = { sec ->
+                                        requestedSecuritySection = sec
+                                        page = 2
+                                    },
+                                )
+                            1 -> FirewallScreen(conf, ::requestVpnWithPermission)
+                            2 ->
+                                SecurityScreen(
+                                    p = conf,
+                                    requestedSection = requestedSecuritySection,
+                                    sharedQuery = sharedTextPayload,
+                                    onConsumeRequest = {
+                                        requestedSecuritySection = -1
+                                        sharedTextPayload = null
+                                    },
+                                )
+                            3 -> ActivityLog(conf)
+                            4 -> Settings(conf)
                         }
                     }
                 }
@@ -208,7 +279,7 @@ internal fun compactCount(n: Long): String =
     }
 
 @Composable
-fun Home(p: Preferences, start: () -> Unit) {
+fun Home(p: Preferences, start: () -> Unit, openSecurity: (Int) -> Unit = {}) {
     val c = LocalContext.current
     val state by status.collectAsState()
     val active = state == Status.Active
@@ -306,9 +377,18 @@ fun Home(p: Preferences, start: () -> Unit) {
             { c.startActivity(Intent(c, BrowseActivity::class.java)) },
             Modifier.fillMaxWidth(),
         ) {
-            Text("Browse with ad blocking")
+            Text("Browse with ad & phishing blocking")
         }
-        Hint("Browse blocks ad requests and hides common ad spaces, even when the VPN is off.")
+        Row(
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedButton({ openSecurity(0) }) { Text("Download sandbox") }
+            OutlinedButton({ openSecurity(1) }) { Text("Malware scan") }
+            OutlinedButton({ openSecurity(2) }) { Text("Phishing check") }
+            OutlinedButton({ openSecurity(3) }) { Text("Cache cleanup") }
+        }
+        Hint("Browse blocks ads, intercepts phishing pages, and sandboxes downloads before release.")
         NetworkStatus(p, active)
         Panel {
             Title("Blocked DNS requests")
@@ -366,151 +446,6 @@ fun Home(p: Preferences, start: () -> Unit) {
         Hint(
             "AdShield uses Android’s VPN slot. Other VPNs may disconnect. Firewall rules route traffic through a local relay on the selected network."
         )
-    }
-}
-
-private data class AppEntry(val pkg: String, val label: String, val launcher: Boolean)
-
-@SuppressLint("QueryPermissionsNeeded")
-@Composable
-fun Apps(p: Preferences) {
-    val c = LocalContext.current
-    var search by rememberSaveable { mutableStateOf("") }
-    var onlyModified by rememberSaveable { mutableStateOf(false) }
-    var sortByHits by rememberSaveable { mutableStateOf(false) }
-    var showSystem by rememberSaveable { mutableStateOf(false) }
-    val apps by
-        produceState<List<AppEntry>?>(null) {
-            value =
-                withContext(Dispatchers.IO) {
-                    val pm = c.packageManager
-                    val launchers =
-                        pm.queryIntentActivities(
-                                Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER),
-                                0,
-                            )
-                            .associate {
-                                it.activityInfo.packageName to it.loadLabel(pm).toString()
-                            }
-                    pm.getInstalledPackages(PackageManager.GET_PERMISSIONS)
-                        .filter { info ->
-                            info.packageName != c.packageName &&
-                                (info.packageName in launchers ||
-                                    info.requestedPermissions?.contains(
-                                        android.Manifest.permission.INTERNET
-                                    ) == true)
-                        }
-                        .map { info ->
-                            val pkg = info.packageName
-                            val label =
-                                launchers[pkg]
-                                    ?: info.applicationInfo
-                                        ?.loadLabel(pm)
-                                        ?.toString()
-                                        ?.takeIf { it.isNotBlank() }
-                                    ?: pkg
-                            AppEntry(pkg, label, pkg in launchers)
-                        }
-                        .distinctBy { it.pkg }
-                        .sortedBy { it.label.lowercase() }
-                }
-        }
-    val totals by remember { History.get(c).totals() }.collectAsState(emptyList())
-    val counts = remember(totals) { totals.associate { it.app to it.count } }
-    val excludedSet = p[exclusions].orEmpty()
-    val wifiBlocked = p[noWifi].orEmpty()
-    val dataBlocked = p[noData].orEmpty()
-    val modifiedPkgs = excludedSet + wifiBlocked + dataBlocked
-    Hint(
-        "Switch off a network to block access while the VPN runs. This activates local traffic forwarding and may disrupt connections. Firewall rules override DNS exclusions."
-    )
-    Hint(
-        "Blocked queries since v2 • Unattributed ${counts["Unattributed"] ?: 0}. Android often hides DNS ownership."
-    )
-    OutlinedTextField(
-        search,
-        { search = it },
-        Modifier.fillMaxWidth().padding(top = 10.dp, bottom = 6.dp),
-        label = { Text("Search apps") },
-        trailingIcon =
-            if (search.isNotEmpty()) {
-                {
-                    IconButton({ search = "" }) {
-                        Icon(Icons.Default.Clear, "Clear search")
-                    }
-                }
-            } else null,
-        singleLine = true,
-    )
-    Row(
-        Modifier.horizontalScroll(rememberScrollState()).padding(bottom = 6.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        FilterChip(
-            onlyModified,
-            { onlyModified = !onlyModified },
-            { Text("Modified (${modifiedPkgs.size})") },
-        )
-        FilterChip(
-            sortByHits,
-            { sortByHits = !sortByHits },
-            { Text("Most blocked") },
-        )
-        FilterChip(
-            showSystem,
-            { showSystem = !showSystem },
-            { Text("System apps") },
-        )
-    }
-    val results =
-        apps
-            .orEmpty()
-            .filter { entry ->
-                (showSystem || entry.launcher || entry.pkg in modifiedPkgs) &&
-                    (!onlyModified || entry.pkg in modifiedPkgs) &&
-                    (entry.label.contains(search, true) || entry.pkg.contains(search, true))
-            }
-            .let { list ->
-                if (sortByHits)
-                    list.sortedWith(
-                        compareByDescending<AppEntry> { counts[it.pkg] ?: 0L }
-                            .thenBy { it.label.lowercase() }
-                    )
-                else list
-            }
-    if (apps == null) CircularProgressIndicator()
-    else if (results.isEmpty()) Hint("No matching apps")
-    LazyColumn {
-        items(results, key = { it.pkg }) { entry ->
-            val pkg = entry.pkg
-            Column(Modifier.padding(vertical = 8.dp)) {
-                Title(entry.label)
-                Hint(
-                    "${counts[pkg] ?: 0} blocked DNS requests" +
-                        if (!entry.launcher) " • System" else ""
-                )
-                Row(
-                    Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    for ((key, label) in
-                        listOf(exclusions to "Filter", noWifi to "Wi-Fi", noData to "Mobile")) {
-                        val on = pkg !in p[key].orEmpty()
-                        FilterChip(
-                            on,
-                            {
-                                c.save {
-                                    val items = it[key].orEmpty()
-                                    it[key] = if (pkg in items) items - pkg else items + pkg
-                                }
-                            },
-                            { Text(label + if (on) " on" else " off") },
-                        )
-                    }
-                }
-                HorizontalDivider()
-            }
-        }
     }
 }
 
@@ -744,10 +679,10 @@ fun Settings(p: Preferences) {
         Panel {
             Title("Privacy")
             Hint(
-                "Matching runs locally. Allowed lookups use the selected resolver. Updates contact GitHub. No analytics or remote VPN. Manage optional history in Activity."
+                "Matching, malware scanning, phishing checks, and download sandboxing run 100% locally on your device. Allowed lookups use the selected resolver. Updates contact GitHub. No analytics or remote VPN."
             )
             Hint(
-                "Apps with built-in DNS and Android Private DNS can bypass filtering. Ads hosted with content may still appear."
+                "Apps with built-in DNS and Android Private DNS can bypass filtering unless Strict DNS is enabled under Firewall. Ads hosted with content may still appear."
             )
         }
     }

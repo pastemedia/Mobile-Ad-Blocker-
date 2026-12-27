@@ -29,6 +29,8 @@ val privateDnsWarning = MutableStateFlow(false)
 val captivePortalWarning = MutableStateFlow(false)
 val bypassWarning = MutableStateFlow(false)
 val dropped = MutableStateFlow(0L)
+val activeTransport = MutableStateFlow(0)
+val relayRunning = MutableStateFlow(false)
 val status = MutableStateFlow(Status.Off)
 const val STOP = "stop"
 const val START = "start"
@@ -153,6 +155,7 @@ class Shield : VpnService() {
         preferIpv6 = chosen != null && !chosen.hasV4 && chosen.hasV6
         privateDnsWarning.value = chosen?.privateDns == true
         captivePortalWarning.value = chosen?.captive == true
+        activeTransport.value = chosen?.transport ?: 0
         transports.value = chosen?.key to (chosen?.transport ?: 0)
         if (prev != chosen?.key) {
             runCatching { setUnderlyingNetworks(chosen?.key?.let { arrayOf(it) }) }
@@ -216,6 +219,7 @@ class Shield : VpnService() {
         dropped.value = 0
         bypassWarning.value = false
         captivePortalWarning.value = false
+        relayRunning.value = false
         show(Status.Starting)
         cm.registerNetworkCallback(
             NetworkRequest.Builder()
@@ -306,12 +310,21 @@ class Shield : VpnService() {
                                             2 -> mobile
                                             else -> wifi + mobile
                                         }
-                                    val apps = conf[exclusions].orEmpty() - restricted
+                                    val portRules =
+                                        conf[blockRiskyPorts] == true || conf[strictDns] == true
+                                    val needRelay = restricted.isNotEmpty() || portRules
+                                    val apps =
+                                        if (portRules) emptySet()
+                                        else conf[exclusions].orEmpty() - restricted
+                                    val excludedDnsOnly =
+                                        if (portRules) conf[exclusions].orEmpty() - restricted
+                                        else emptySet()
                                     val next =
                                         listOf(
                                             apps,
                                             restricted,
-                                            if (restricted.isNotEmpty()) net else null,
+                                            needRelay,
+                                            if (needRelay) net else null,
                                         )
                                     val v = (conf[refreshed] ?: 0L) to conf.lists()
                                     val names =
@@ -331,7 +344,16 @@ class Shield : VpnService() {
                                                         .getOrNull()
                                                 }
                                                 .toSet()
-                                        connect(apps, uids)
+                                        val dnsBypassUids =
+                                            excludedDnsOnly
+                                                .mapNotNull {
+                                                    runCatching {
+                                                            packageManager.getPackageUid(it, 0)
+                                                        }
+                                                        .getOrNull()
+                                                }
+                                                .toSet()
+                                        connect(apps, uids, dnsBypassUids, needRelay)
                                         route = next
                                     }
                                     resetTimer()
@@ -368,18 +390,23 @@ class Shield : VpnService() {
             else -> Status.Active
         }
 
-    private fun connect(apps: Set<String>, restricted: Set<Int>) {
+    private fun connect(
+        apps: Set<String>,
+        restricted: Set<Int>,
+        dnsExcludedUids: Set<Int>,
+        needRelay: Boolean,
+    ) {
         val b =
             Builder()
                 .setSession("AdShield")
-                .setMtu(if (restricted.isEmpty()) 8192 else 1500)
+                .setMtu(if (!needRelay) 8192 else 1500)
                 .addAddress("10.111.222.1", 32)
                 .addDnsServer("10.111.222.2")
                 .addRoute("10.111.222.2", 32)
                 .addAddress("fd77:ad::1", 128)
                 .addDnsServer("fd77:ad::2")
                 .addRoute("fd77:ad::2", 128)
-        if (restricted.isNotEmpty()) b.addRoute("0.0.0.0", 0).addRoute("::", 0)
+        if (needRelay) b.addRoute("0.0.0.0", 0).addRoute("::", 0)
         for (pkg in apps + packageName) try {
             b.addDisallowedApplication(pkg)
         } catch (_: android.content.pm.PackageManager.NameNotFoundException) {}
@@ -390,7 +417,7 @@ class Shield : VpnService() {
         tunnel =
             scope.launch(Dispatchers.IO) {
                 try {
-                    pump(fd, restricted)
+                    pump(fd, restricted, dnsExcludedUids, needRelay)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -401,7 +428,12 @@ class Shield : VpnService() {
             }
     }
 
-    private suspend fun pump(pfd: ParcelFileDescriptor, restricted: Set<Int>) {
+    private suspend fun pump(
+        pfd: ParcelFileDescriptor,
+        restricted: Set<Int>,
+        dnsExcludedUids: Set<Int>,
+        needRelay: Boolean,
+    ) {
         val fd = pfd.fileDescriptor
         val output = FileOutputStream(fd)
         val poll =
@@ -415,7 +447,8 @@ class Shield : VpnService() {
         val slots = kotlinx.coroutines.sync.Semaphore(64)
         val owners = android.util.LruCache<FlowKey, Pair<Int, Long>>(2048)
         val labels = android.util.LruCache<Int, String>(256)
-        val handle = if (restricted.isEmpty()) 0L else Relay.begin().also { check(it != 0L) }
+        val handle = if (!needRelay) 0L else Relay.begin().also { check(it != 0L) }
+        relayRunning.value = handle != 0L
         try {
             coroutineScope {
                 if (handle != 0L)
@@ -450,7 +483,15 @@ class Shield : VpnService() {
                                 }
                                 .getOrDefault(-1)
                                 .also { if (it >= 0 && !flow.dns) owners.put(flow, it to now) }
-                    if (denyFlow(uid, restricted, flow.dns)) {
+                    if (
+                        denyPacket(
+                            uid,
+                            restricted,
+                            flow,
+                            config[blockRiskyPorts] == true,
+                            config[strictDns] == true,
+                        )
+                    ) {
                         dropped.value++
                         continue
                     }
@@ -470,7 +511,10 @@ class Shield : VpnService() {
                     launch {
                         try {
                             val q = packet.question
-                            val block = current() == Status.Active && filter.blocked(q.name)
+                            val block =
+                                current() == Status.Active &&
+                                    uid !in dnsExcludedUids &&
+                                    filter.blocked(q.name)
                             val answer = if (block) q.error(3) else resolve(q)
                             ensureActive()
                             val reply =
@@ -498,6 +542,7 @@ class Shield : VpnService() {
                 }
             }
         } finally {
+            relayRunning.value = false
             if (handle != 0L) Relay.end(handle)
         }
     }
@@ -561,6 +606,8 @@ class Shield : VpnService() {
     override fun onDestroy() {
         privateDnsWarning.value = false
         captivePortalWarning.value = false
+        activeTransport.value = 0
+        relayRunning.value = false
         clearDotPool()
         scope.cancel()
         descriptor?.close()

@@ -78,8 +78,24 @@ data class FlowKey(val proto: Int, val src: InetSocketAddress, val dst: InetSock
     }
 }
 
+val riskyPorts = setOf(23, 135, 137, 138, 139, 445, 5555)
+
 fun denyFlow(uid: Int, blocked: Set<Int>, dns: Boolean): Boolean =
     uid in blocked || (uid < 0 && blocked.isNotEmpty() && !dns)
+
+fun denyPacket(
+    uid: Int,
+    blocked: Set<Int>,
+    flow: FlowKey,
+    riskyPortBlock: Boolean = false,
+    strictDnsBlock: Boolean = false,
+): Boolean {
+    if (denyFlow(uid, blocked, flow.dns)) return true
+    if (riskyPortBlock && (flow.dst.port in riskyPorts || flow.src.port in riskyPorts)) return true
+    if (strictDnsBlock && ((!flow.virtual && flow.dst.port == 53) || flow.dst.port == 853))
+        return true
+    return false
+}
 
 fun activeLists(mode: String, game: Boolean, secure: Boolean) = buildList {
     add(
