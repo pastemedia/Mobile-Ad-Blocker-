@@ -74,4 +74,37 @@ class PolicyTest {
         b.put(6, 0x2000)
         assertNull(FlowKey.parse(b))
     }
+
+    @Test
+    fun networkHandoverFallback() {
+        val cell = NetState("cell", transport = 2, validated = true, hasV4 = false, hasV6 = true)
+        val weakWifi = NetState("wifi", transport = 1, validated = false)
+        assertEquals("cell", chooseUpstream("cell", listOf(cell, weakWifi))?.key)
+        val goodWifi = weakWifi.copy(validated = true)
+        assertEquals("wifi", chooseUpstream("wifi", listOf(cell, goodWifi))?.key)
+        // When Wi-Fi drops, upstream falls back immediately to cellular rather than null.
+        val recovered = chooseUpstream(null, listOf(cell))
+        assertNotNull(recovered)
+        assertEquals("cell", recovered!!.key)
+        assertTrue(!recovered.hasV4 && recovered.hasV6)
+        assertNull(chooseUpstream("wifi", emptyList()))
+    }
+
+    @Test
+    fun dualStackEndpointsAndStatus() {
+        assertEquals("https://1.1.1.1/dns-query", dohUrl("1.1.1.1"))
+        assertEquals("https://[2606:4700:4700::1111]/dns-query", dohUrl("2606:4700:4700::1111"))
+        assertEquals("1.1.1.1", cloudflareEndpoints(preferV6 = false).first())
+        assertEquals("2606:4700:4700::1111", cloudflareEndpoints(preferV6 = true).first())
+        assertEquals("1.0.0.1", cloudflareEndpoints(preferV6 = true, preferred = "1.0.0.1").first())
+        assertTrue(Status.Active.running())
+        assertTrue(Status.Paused.running())
+        assertTrue(Status.Scheduled.running())
+        assertFalse(Status.Off.running())
+        assertFalse(Status.Starting.running())
+        assertEquals("", compactCount(0))
+        assertEquals("42", compactCount(42))
+        assertEquals("1.5k", compactCount(1500))
+        assertEquals("2k", compactCount(2000))
+    }
 }

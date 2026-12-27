@@ -29,55 +29,148 @@ fun InputStream.bytes(limit: Int): ByteArray = use { input ->
     ByteArrayOutputStream().apply { input.copyBounded(this, limit) }.toByteArray()
 }
 
-// Hostname validation stays enabled for both encrypted transports.
-fun encrypted(network: Network, q: Question, mode: String): ByteArray {
-    val data = q.bytes
-    val answer =
-        if (mode == "DoT") {
-            network.socketFactory.createSocket().use { raw ->
-                raw.connect(InetSocketAddress("1.1.1.1", 853), 3500)
-                val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
-                (factory.createSocket(raw, "one.one.one.one", 853, true) as SSLSocket).use { socket
-                    ->
-                    socket.soTimeout = 4500
-                    socket.sslParameters =
-                        socket.sslParameters.apply { endpointIdentificationAlgorithm = "HTTPS" }
-                    socket.startHandshake()
-                    val out = DataOutputStream(socket.outputStream)
-                    out.writeShort(data.size)
-                    out.write(data)
-                    out.flush()
-                    val input = DataInputStream(socket.inputStream)
-                    ByteArray(input.readUnsignedShort().also { require(it in 12..8144) }).also {
-                        input.readFully(it)
-                    }
-                }
-            }
-        } else {
-            val conn =
-                network.openConnection(URL("https://1.1.1.1/dns-query"), Proxy.NO_PROXY)
-                    as HttpsURLConnection
-            try {
-                conn.connectTimeout = 3500
-                conn.readTimeout = 4500
-                conn.instanceFollowRedirects = false
-                conn.requestMethod = "POST"
-                conn.doOutput = true
-                conn.setRequestProperty("Content-Type", "application/dns-message")
-                conn.setRequestProperty("Accept", "application/dns-message")
-                conn.setFixedLengthStreamingMode(data.size)
-                conn.outputStream.use { it.write(data) }
-                require(
-                    conn.responseCode == 200 &&
-                        conn.contentType?.startsWith("application/dns-message") == true
-                )
-                conn.inputStream.bytes(8144)
-            } finally {
-                conn.disconnect()
+private class PooledDot(
+    val network: Network,
+    val endpoint: String,
+    val socket: SSLSocket,
+    val touchedMs: Long,
+) {
+    fun alive(nowMs: Long) =
+        nowMs - touchedMs < 25_000L &&
+            !socket.isClosed &&
+            socket.isConnected &&
+            !socket.isInputShutdown &&
+            !socket.isOutputShutdown
+}
+
+private val dotPool = ArrayDeque<PooledDot>()
+@Volatile private var preferredCloudflare: String? = null
+
+private fun nowMs() = System.nanoTime() / 1_000_000L
+
+private fun takeDot(network: Network, endpoint: String): SSLSocket? {
+    val expired = mutableListOf<SSLSocket>()
+    var match: SSLSocket? = null
+    val now = nowMs()
+    synchronized(dotPool) {
+        val it = dotPool.iterator()
+        while (it.hasNext()) {
+            val item = it.next()
+            if (!item.alive(now)) {
+                it.remove()
+                expired.add(item.socket)
+            } else if (match == null && item.network == network && item.endpoint == endpoint) {
+                it.remove()
+                match = item.socket
             }
         }
-    require(answer.size >= 12 && answer.word(0) == data.word(0) && answer.u(2) and 128 != 0)
-    return answer
+    }
+    expired.forEach { runCatching { it.close() } }
+    return match
+}
+
+private fun giveDot(network: Network, endpoint: String, socket: SSLSocket) {
+    var evicted: SSLSocket? = null
+    synchronized(dotPool) {
+        if (dotPool.size >= 4) evicted = dotPool.removeFirst().socket
+        dotPool.addLast(PooledDot(network, endpoint, socket, nowMs()))
+    }
+    evicted?.let { runCatching { it.close() } }
+}
+
+internal fun clearDotPool() {
+    val all = mutableListOf<SSLSocket>()
+    synchronized(dotPool) {
+        while (dotPool.isNotEmpty()) all.add(dotPool.removeFirst().socket)
+    }
+    all.forEach { runCatching { it.close() } }
+}
+
+private fun exchangeDot(socket: SSLSocket, data: ByteArray): ByteArray {
+    val out = DataOutputStream(socket.outputStream)
+    out.writeShort(data.size)
+    out.write(data)
+    out.flush()
+    val input = DataInputStream(socket.inputStream)
+    return ByteArray(input.readUnsignedShort().also { require(it in 12..8144) }).also {
+        input.readFully(it)
+    }
+}
+
+private fun queryDot(network: Network, endpoint: String, data: ByteArray): ByteArray {
+    takeDot(network, endpoint)?.let { pooled ->
+        try {
+            val answer = exchangeDot(pooled, data)
+            giveDot(network, endpoint, pooled)
+            return answer
+        } catch (_: Exception) {
+            runCatching { pooled.close() }
+        }
+    }
+    val raw = network.socketFactory.createSocket()
+    var pooled = false
+    try {
+        raw.connect(InetSocketAddress(endpoint, 853), 3000)
+        val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
+        val socket = factory.createSocket(raw, "one.one.one.one", 853, true) as SSLSocket
+        try {
+            socket.soTimeout = 4000
+            socket.sslParameters =
+                socket.sslParameters.apply { endpointIdentificationAlgorithm = "HTTPS" }
+            socket.startHandshake()
+            val answer = exchangeDot(socket, data)
+            pooled = true
+            giveDot(network, endpoint, socket)
+            return answer
+        } finally {
+            if (!pooled) runCatching { socket.close() }
+        }
+    } finally {
+        if (!pooled) runCatching { raw.close() }
+    }
+}
+
+private fun queryDoh(network: Network, endpoint: String, data: ByteArray): ByteArray {
+    val conn = network.openConnection(URL(dohUrl(endpoint)), Proxy.NO_PROXY) as HttpsURLConnection
+    return try {
+        conn.connectTimeout = 3000
+        conn.readTimeout = 4000
+        conn.instanceFollowRedirects = false
+        conn.requestMethod = "POST"
+        conn.doOutput = true
+        conn.setRequestProperty("Content-Type", "application/dns-message")
+        conn.setRequestProperty("Accept", "application/dns-message")
+        conn.setFixedLengthStreamingMode(data.size)
+        conn.outputStream.use { it.write(data) }
+        require(
+            conn.responseCode == 200 &&
+                conn.contentType?.startsWith("application/dns-message") == true
+        )
+        conn.inputStream.bytes(8144)
+    } finally {
+        conn.disconnect()
+    }
+}
+
+// Hostname validation stays enabled for both encrypted transports across IPv4 and IPv6 endpoints.
+fun encrypted(network: Network, q: Question, mode: String, preferV6: Boolean = false): ByteArray {
+    val data = q.bytes
+    var lastError: Exception? = null
+    for (endpoint in cloudflareEndpoints(preferV6, preferredCloudflare)) {
+        try {
+            val answer =
+                if (mode == "DoT") queryDot(network, endpoint, data)
+                else queryDoh(network, endpoint, data)
+            require(
+                answer.size >= 12 && answer.word(0) == data.word(0) && answer.u(2) and 128 != 0
+            )
+            preferredCloudflare = endpoint
+            return answer
+        } catch (e: Exception) {
+            lastError = e
+        }
+    }
+    throw lastError ?: IOException("Encrypted DNS lookup failed")
 }
 
 private const val REPO = "pastemedia/Mobile-Ad-Blocker-"
@@ -123,6 +216,7 @@ class ReleaseCheck(c: Context, p: WorkerParameters) : CoroutineWorker(c, p) {
                 val tag = meta.getString("tag_name")
                 val installed = c.packageManager.getPackageInfo(c.packageName, 0).versionName!!
                 if (!newer(tag, installed)) {
+                    File(c.cacheDir, "verified.apk").delete()
                     c.prefs.edit {
                         it[updateMessage] = "No newer stable release • " + java.time.LocalDate.now()
                         it.remove(updatePath)
@@ -149,15 +243,24 @@ class ReleaseCheck(c: Context, p: WorkerParameters) : CoroutineWorker(c, p) {
                 val version = c.verifyApk(file)
                 require(tag == "v$version")
                 val ready = File(c.cacheDir, "verified.apk")
+                if (ready.exists()) ready.delete()
                 check(file.renameTo(ready))
                 c.prefs.edit {
                     it[updatePath] = ready.name
                     it[updateMessage] = "Version $version • signature verified"
                 }
                 Result.success()
-            } catch (e: Exception) {
+            } catch (e: IOException) {
+                val existing = File(c.cacheDir, "verified.apk").exists()
                 c.prefs.edit {
-                    it[updateMessage] = "Could not verify a release. Retry later."
+                    it[updateMessage] = "Couldn’t reach GitHub. Retry later."
+                    if (!existing) it.remove(updatePath)
+                }
+                Result.failure()
+            } catch (e: Exception) {
+                File(c.cacheDir, "verified.apk").delete()
+                c.prefs.edit {
+                    it[updateMessage] = "Release verification failed. APK rejected."
                     it.remove(updatePath)
                 }
                 Result.failure()

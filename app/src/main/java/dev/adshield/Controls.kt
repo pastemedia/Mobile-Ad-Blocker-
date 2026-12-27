@@ -1,6 +1,5 @@
 package dev.adshield
 
-import android.app.TimePickerDialog
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -28,26 +27,59 @@ fun Choices(options: List<String>, selected: String, change: (String) -> Unit) {
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ProtectionControls(p: Preferences) {
     val c = LocalContext.current
+    var editingTime by remember { mutableStateOf<Preferences.Key<Int>?>(null) }
+    editingTime?.let { key ->
+        val currentMinutes = p[key] ?: if (key == startAt) 480 else 1320
+        val pickerState =
+            rememberTimePickerState(
+                initialHour = currentMinutes / 60,
+                initialMinute = currentMinutes % 60,
+                is24Hour = true,
+            )
+        AlertDialog(
+            onDismissRequest = { editingTime = null },
+            title = { Text(if (key == startAt) "Schedule start" else "Schedule end") },
+            text = { TimePicker(state = pickerState) },
+            confirmButton = {
+                TextButton({
+                    c.save { it[key] = pickerState.hour * 60 + pickerState.minute }
+                    editingTime = null
+                }) {
+                    Text("Save")
+                }
+            },
+            dismissButton = { TextButton({ editingTime = null }) { Text("Cancel") } },
+        )
+    }
     Panel {
         Title("Filtering")
         SwitchLine("Extra web ad domains", p[webAds] != false) { v -> c.save { it[webAds] = v } }
         Hint(
             "Applies across filtered apps and Browse. In other browsers, custom Secure DNS may skip VPN filtering. Check that Filter is on under Apps."
         )
-        Choices(modes, p[profile] ?: "Balanced") { mode ->
+        val gamingOn = p[game] == true
+        Choices(modes, if (gamingOn) "" else (p[profile] ?: "Balanced")) { mode ->
             c.save {
                 it[profile] = mode
                 it[game] = false
             }
         }
-        Hint(
-            if (p[game] == true) "Gaming uses Pro until you turn it off or choose another profile."
-            else
+        if (gamingOn) {
+            FilterChip(
+                selected = true,
+                onClick = { c.save { it[game] = false } },
+                label = { Text("Gaming mode (Pro) • Tap to exit") },
+            )
+            Hint("Gaming mode overrides your profile with Pro until turned off.")
+        } else {
+            Hint(
                 "Light uses HaGeZi Light, Balanced uses Normal and Aggressive uses Pro. Stricter lists may interrupt apps."
-        )
+            )
+        }
         SwitchLine("Malware & phishing", p[threats] == true) { v -> c.save { it[threats] = v } }
         Hint("Adds HaGeZi Threat Intelligence Mini.")
     }
@@ -55,7 +87,7 @@ fun ProtectionControls(p: Preferences) {
         Title("DNS resolver")
         Choices(dnsModes, p[resolver] ?: "System") { v -> c.save { it[resolver] = v } }
         Hint(
-            "System uses your network resolver. DoH and DoT send allowed lookups to Cloudflare over HTTPS or TLS. If encryption fails, lookups fail."
+            "System uses your network resolver. DoH and DoT send allowed lookups to Cloudflare over IPv4 or IPv6 HTTPS/TLS. If encryption fails, lookups fail."
         )
     }
     Panel {
@@ -67,16 +99,7 @@ fun ProtectionControls(p: Preferences) {
             Row {
                 for ((key, label) in listOf(startAt to "Start", stopAt to "End")) {
                     val m = p[key] ?: if (key == startAt) 480 else 1320
-                    TextButton({
-                        TimePickerDialog(
-                                c,
-                                { _, h, min -> c.save { it[key] = h * 60 + min } },
-                                m / 60,
-                                m % 60,
-                                true,
-                            )
-                            .show()
-                    }) {
+                    TextButton({ editingTime = key }) {
                         Text("$label %02d:%02d".format(m / 60, m % 60))
                     }
                 }
@@ -93,6 +116,21 @@ fun Transfers(p: Preferences) {
     val c = LocalContext.current
     val scope = rememberCoroutineScope()
     var pending by remember { mutableStateOf<Uri?>(null) }
+    val releaseWork by
+        remember { WorkManager.getInstance(c).getWorkInfosForUniqueWorkFlow("manualRelease") }
+            .collectAsState(emptyList())
+    val checking =
+        releaseWork.any {
+            it.state == WorkInfo.State.RUNNING || it.state == WorkInfo.State.ENQUEUED
+        }
+    val cachedName = p[updatePath]
+    val apkExists =
+        remember(cachedName, releaseWork) {
+            cachedName != null && File(c.cacheDir, cachedName).exists()
+        }
+    LaunchedEffect(cachedName, apkExists) {
+        if (cachedName != null && !apkExists) c.save { it.remove(updatePath) }
+    }
     fun task(message: String, body: suspend () -> Unit) {
         scope.launch {
             val ok = withContext(Dispatchers.IO) { runCatching { body() }.isSuccess }
@@ -154,27 +192,30 @@ fun Transfers(p: Preferences) {
                 }
         }
     Panel {
-        Title("AdShield 2.1.1")
+        Title("AdShield 2.1.2")
         SwitchLine("Daily app update check", p[checkApk] != false) { v ->
             c.save { it[checkApk] = v }
         }
         Hint(
             "On unmetered networks, check GitHub and download newer releases for signature verification. Installation is manual."
         )
+        if (checking) LinearProgressIndicator(Modifier.fillMaxWidth())
         p[updateMessage]?.let { Hint(it) }
-        TextButton({
-            val req =
-                OneTimeWorkRequestBuilder<ReleaseCheck>()
-                    .setInputData(workDataOf("manual" to true))
-                    .build()
-            WorkManager.getInstance(c)
-                .enqueueUniqueWork("manualRelease", ExistingWorkPolicy.KEEP, req)
-            Toast.makeText(c, "Checking GitHub…", Toast.LENGTH_SHORT).show()
-        }) {
-            Text("Check now")
+        TextButton(
+            {
+                val req =
+                    OneTimeWorkRequestBuilder<ReleaseCheck>()
+                        .setInputData(workDataOf("manual" to true))
+                        .build()
+                WorkManager.getInstance(c)
+                    .enqueueUniqueWork("manualRelease", ExistingWorkPolicy.KEEP, req)
+                Toast.makeText(c, "Checking GitHub…", Toast.LENGTH_SHORT).show()
+            },
+            enabled = !checking,
+        ) {
+            Text(if (checking) "Checking…" else "Check now")
         }
-        if (p[updatePath] != null)
-            Button({ saveApk.launch("AdShield.apk") }) { Text("Save verified APK") }
+        if (apkExists) Button({ saveApk.launch("AdShield.apk") }) { Text("Save verified APK") }
     }
     Panel {
         Title("Backup & restore")
@@ -198,6 +239,7 @@ fun Transfers(p: Preferences) {
 fun NetworkStatus(p: Preferences, active: Boolean) {
     val c = LocalContext.current
     val privateDns by privateDnsWarning.collectAsState()
+    val captive by captivePortalWarning.collectAsState()
     val bypass by bypassWarning.collectAsState()
     val blocked by dropped.collectAsState()
     val running by status.collectAsState()
@@ -208,8 +250,14 @@ fun NetworkStatus(p: Preferences, active: Boolean) {
                 "Uses Pro for all apps. Reward pause suspends DNS filtering for one minute. Firewall rules stay active."
             )
             if (active) OutlinedButton({ c.command(WAIT, 1) }) { Text("Reward pause • 1 min") }
-        } else Hint("${p[profile]?:"Balanced"}  •  ${p[resolver]?:"System"} DNS")
-        if (running == Status.Active || running == Status.Paused || running == Status.Scheduled) {
+        } else Hint("${p[profile] ?: "Balanced"}  •  ${p[resolver] ?: "System"} DNS")
+        if (running.running()) {
+            if (captive && (p[resolver] ?: "System") != "System") {
+                Text("Captive portal Wi-Fi", color = MaterialTheme.colorScheme.error)
+                Hint(
+                    "Public Wi-Fi sign-in pages may fail while DoH or DoT is enabled. Pause protection or switch to System DNS to sign in."
+                )
+            }
             if (privateDns || bypass)
                 Text("Possible DNS bypass", color = MaterialTheme.colorScheme.error)
             if (privateDns)

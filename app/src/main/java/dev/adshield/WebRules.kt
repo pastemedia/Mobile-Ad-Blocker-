@@ -41,7 +41,13 @@ val webHosts =
 
 private val adPath =
     Regex(
-        """(?:^|/)(?:ads?|adverts?|advertisements?|adserver|adservice|adslots?|ad-banners?|adunits?|pagead|prebid|banner-ads?)(?:/|$)|(?:^|/)(?:adsbygoogle|prebid|gpt|adserver|ads|adscript|adservice)(?:[.-]min)?\.js$""",
+        """(?:^|/)(?:ads|adverts?|advertisements?|adserver|adservice|adslots?|ad-banners?|adunits?|pagead|prebid|banner-ads?)(?:/|$)|(?:^|/)(?:adsbygoogle|prebid|gpt_?pubads|pubads_impl|adserver|ads|adscript|adservice)(?:[.-]min)?\.js$""",
+        RegexOption.IGNORE_CASE,
+    )
+
+private val blockedScheme =
+    Regex(
+        "^(?:javascript|data|file|content|intent|about|blob|vbscript|mailto|tel|sms|geo|market):",
         RegexOption.IGNORE_CASE,
     )
 
@@ -53,11 +59,25 @@ fun Filter.webBlocked(host: String, path: String, main: Boolean): Boolean {
 fun destination(text: String): String? {
     val raw = text.trim()
     if (raw.isBlank() || raw.length > 4096) return null
-    val explicit = raw.startsWith("https://", true)
-    if (!explicit && Regex("^[a-zA-Z][a-zA-Z0-9+.-]*:").containsMatchIn(raw)) return null
-    if (!explicit && (raw.any { it.isWhitespace() } || !raw.substringBefore('/').contains('.')))
+    if (blockedScheme.containsMatchIn(raw)) return null
+    if (raw.startsWith("https://", true))
+        return ("https://" + raw.substring(8)).takeIf { safeWebUrl(it) }
+    if (raw.startsWith("http://", true))
+        return ("https://" + raw.substring(7)).takeIf { safeWebUrl(it) }
+    if (Regex("^[a-zA-Z][a-zA-Z0-9+.-]*://").containsMatchIn(raw)) return null
+    if (raw.any { it.isWhitespace() })
         return "https://duckduckgo.com/?q=" + URLEncoder.encode(raw, "UTF-8")
-    val url = if (explicit) raw else "https://$raw"
+    val authority = raw.substringBefore('/').substringBefore('?').substringBefore('#')
+    val hostPart = authority.substringBefore(':')
+    val portPart = authority.substringAfter(':', "")
+    val looksLikeHost =
+        '.' in hostPart &&
+            !hostPart.startsWith('.') &&
+            !hostPart.endsWith('.') &&
+            (portPart.isEmpty() || portPart.all { it.isDigit() })
+    if (!looksLikeHost)
+        return "https://duckduckgo.com/?q=" + URLEncoder.encode(raw, "UTF-8")
+    val url = "https://$raw"
     return url.takeIf { safeWebUrl(it) }
 }
 

@@ -26,12 +26,15 @@ enum class Status {
 }
 
 val privateDnsWarning = MutableStateFlow(false)
+val captivePortalWarning = MutableStateFlow(false)
 val bypassWarning = MutableStateFlow(false)
 val dropped = MutableStateFlow(0L)
 val status = MutableStateFlow(Status.Off)
 const val STOP = "stop"
 const val START = "start"
 const val WAIT = "pause"
+
+fun Status.running() = this == Status.Active || this == Status.Paused || this == Status.Scheduled
 
 fun Context.command(action: String, minutes: Int = 0) {
     startForegroundService(
@@ -57,9 +60,17 @@ class Restart : BroadcastReceiver() {
 
 class Toggle : TileService() {
     override fun onStartListening() {
-        val on = status.value == Status.Active || status.value == Status.Scheduled
+        val s = status.value
         qsTile?.apply {
-            state = if (on) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+            state = if (s.running()) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+            subtitle =
+                when (s) {
+                    Status.Active -> "Active"
+                    Status.Paused -> "Paused"
+                    Status.Scheduled -> "Scheduled"
+                    Status.Starting -> "Starting"
+                    else -> "Off"
+                }
             updateTile()
         }
     }
@@ -73,18 +84,19 @@ class Toggle : TileService() {
                     PendingIntent.getActivity(this, 0, launch, PendingIntent.FLAG_IMMUTABLE)
                 )
             else startActivity(launch)
-        } else
-            command(
-                if (status.value == Status.Active || status.value == Status.Scheduled) STOP
-                else START
-            )
+        } else command(if (status.value.running()) STOP else START)
     }
 }
 
 class Shield : VpnService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val cm by lazy { getSystemService(ConnectivityManager::class.java) }
+    private val netLock = Any()
+    private val knownCaps = LinkedHashMap<Network, NetworkCapabilities>()
+    private val knownLinks = HashMap<Network, LinkProperties>()
+    private var defaultNetwork: Network? = null
     @Volatile private var upstream: Network? = null
+    @Volatile private var preferIpv6 = false
     @Volatile private var filter = Filter(emptySet())
     @Volatile private var logEnabled = false
     @Volatile private var until = 0L
@@ -94,33 +106,104 @@ class Shield : VpnService() {
     private var timer: Job? = null
     private val transports = MutableStateFlow<Pair<Network?, Int>>(null to 0)
     @Volatile private var config = androidx.datastore.preferences.core.emptyPreferences()
+
+    private fun syncNetworks() {
+        val chosen =
+            synchronized(netLock) {
+                val candidates =
+                    knownCaps.entries
+                        .filter { !it.value.hasTransport(NetworkCapabilities.TRANSPORT_VPN) }
+                        .map { (net, caps) ->
+                            val lp = knownLinks[net]
+                            val hasV4 =
+                                lp?.linkAddresses?.any {
+                                    it.address is java.net.Inet4Address &&
+                                        !it.address.isLoopbackAddress
+                                } ?: true
+                            val hasV6 =
+                                lp?.linkAddresses?.any {
+                                    it.address is java.net.Inet6Address &&
+                                        !it.address.isLinkLocalAddress &&
+                                        !it.address.isLoopbackAddress
+                                } == true
+                            NetState(
+                                key = net,
+                                transport =
+                                    when {
+                                        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> 1
+                                        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ->
+                                            2
+                                        else -> 0
+                                    },
+                                validated =
+                                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+                                captive =
+                                    caps.hasCapability(
+                                        NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL
+                                    ),
+                                privateDns = lp?.isPrivateDnsActive == true,
+                                hasV4 = hasV4,
+                                hasV6 = hasV6,
+                            )
+                        }
+                chooseUpstream(defaultNetwork ?: cm.activeNetwork, candidates)
+            }
+        val prev = upstream
+        upstream = chosen?.key
+        preferIpv6 = chosen != null && !chosen.hasV4 && chosen.hasV6
+        privateDnsWarning.value = chosen?.privateDns == true
+        captivePortalWarning.value = chosen?.captive == true
+        transports.value = chosen?.key to (chosen?.transport ?: 0)
+        if (prev != chosen?.key) {
+            runCatching { setUnderlyingNetworks(chosen?.key?.let { arrayOf(it) }) }
+        }
+    }
+
     private val callback =
         object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                upstream = network
+                synchronized(netLock) {
+                    cm.getNetworkCapabilities(network)?.let { knownCaps[network] = it }
+                    cm.getLinkProperties(network)?.let { knownLinks[network] = it }
+                }
+                syncNetworks()
             }
 
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-                if (network == upstream)
-                    transports.value =
-                        network to
-                            when {
-                                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> 1
-                                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> 2
-                                else -> 0
-                            }
+                synchronized(netLock) { knownCaps[network] = caps }
+                syncNetworks()
             }
 
             override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) {
-                if (network == upstream) privateDnsWarning.value = lp.isPrivateDnsActive
+                synchronized(netLock) { knownLinks[network] = lp }
+                syncNetworks()
             }
 
             override fun onLost(network: Network) {
-                if (upstream == network) {
-                    upstream = null
-                    transports.value = null to 0
-                    privateDnsWarning.value = false
+                synchronized(netLock) {
+                    knownCaps.remove(network)
+                    knownLinks.remove(network)
+                    if (defaultNetwork == network) defaultNetwork = null
                 }
+                syncNetworks()
+            }
+        }
+
+    private val defaultCallback =
+        object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                val vpn =
+                    cm.getNetworkCapabilities(network)
+                        ?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+                if (!vpn) {
+                    synchronized(netLock) { defaultNetwork = network }
+                    syncNetworks()
+                }
+            }
+
+            override fun onLost(network: Network) {
+                synchronized(netLock) { if (defaultNetwork == network) defaultNetwork = null }
+                syncNetworks()
             }
         }
 
@@ -132,14 +215,16 @@ class Shield : VpnService() {
             )
         dropped.value = 0
         bypassWarning.value = false
+        captivePortalWarning.value = false
         show(Status.Starting)
-        cm.requestNetwork(
+        cm.registerNetworkCallback(
             NetworkRequest.Builder()
                 .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                 .build(),
             callback,
         )
+        runCatching { cm.registerDefaultNetworkCallback(defaultCallback) }
     }
 
     private fun show(s: Status) {
@@ -152,15 +237,14 @@ class Shield : VpnService() {
                 Intent(this, MainActivity::class.java),
                 PendingIntent.FLAG_IMMUTABLE,
             )
-        val action = if (s == Status.Paused) START else STOP
-        val toggle =
+        val stopIntent =
             PendingIntent.getService(
                 this,
-                0,
-                Intent(this, Shield::class.java).setAction(action),
+                2,
+                Intent(this, Shield::class.java).setAction(STOP),
                 PendingIntent.FLAG_IMMUTABLE,
             )
-        val note =
+        val builder =
             Notification.Builder(this, "vpn")
                 .setSmallIcon(R.drawable.shield)
                 .setContentTitle("AdShield • " + s.name)
@@ -170,16 +254,18 @@ class Shield : VpnService() {
                 )
                 .setOngoing(true)
                 .setContentIntent(open)
-                .addAction(
-                    Notification.Action.Builder(
-                            null,
-                            if (action == START) "Resume" else "Stop",
-                            toggle,
-                        )
-                        .build()
+        if (s == Status.Paused) {
+            val resumeIntent =
+                PendingIntent.getService(
+                    this,
+                    1,
+                    Intent(this, Shield::class.java).setAction(START),
+                    PendingIntent.FLAG_IMMUTABLE,
                 )
-                .build()
-        startForeground(101, note)
+            builder.addAction(Notification.Action.Builder(null, "Resume", resumeIntent).build())
+        }
+        builder.addAction(Notification.Action.Builder(null, "Stop", stopIntent).build())
+        startForeground(101, builder.build())
     }
 
     override fun onStartCommand(i: Intent?, flags: Int, id: Int): Int {
@@ -421,7 +507,7 @@ class Shield : VpnService() {
         val mode = config[resolver] ?: "System"
         if (mode != "System")
             return try {
-                encrypted(network, q, mode)
+                encrypted(network, q, mode, preferIpv6)
             } catch (e: Exception) {
                 q.error(2)
             }
@@ -474,9 +560,12 @@ class Shield : VpnService() {
 
     override fun onDestroy() {
         privateDnsWarning.value = false
+        captivePortalWarning.value = false
+        clearDotPool()
         scope.cancel()
         descriptor?.close()
-        cm.unregisterNetworkCallback(callback)
+        runCatching { cm.unregisterNetworkCallback(callback) }
+        runCatching { cm.unregisterNetworkCallback(defaultCallback) }
         if (status.value != Status.Failed) status.value = Status.Off
         TileService.requestListeningState(this, ComponentName(this, Toggle::class.java))
         super.onDestroy()

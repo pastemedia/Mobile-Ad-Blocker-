@@ -48,7 +48,9 @@ data class FlowKey(val proto: Int, val src: InetSocketAddress, val dst: InetSock
                     "8.8.4.4",
                     "9.9.9.9",
                     "2606:4700:4700::1111",
+                    "2606:4700:4700::1001",
                     "2001:4860:4860::8888",
+                    "2001:4860:4860::8844",
                 )
                 .map { InetAddress.getByName(it) }
                 .toSet()
@@ -90,4 +92,38 @@ fun activeLists(mode: String, game: Boolean, secure: Boolean) = buildList {
             }
     )
     if (secure) add("threat")
+}
+
+val cloudflareV4 = listOf("1.1.1.1", "1.0.0.1")
+val cloudflareV6 = listOf("2606:4700:4700::1111", "2606:4700:4700::1001")
+
+fun cloudflareEndpoints(preferV6: Boolean, preferred: String? = null): List<String> {
+    val base = if (preferV6) cloudflareV6 + cloudflareV4 else cloudflareV4 + cloudflareV6
+    return if (preferred != null && preferred in base) listOf(preferred) + (base - preferred)
+    else base
+}
+
+fun dohUrl(ip: String): String =
+    if (':' in ip) "https://[$ip]/dns-query" else "https://$ip/dns-query"
+
+data class NetState<K>(
+    val key: K,
+    val transport: Int,
+    val validated: Boolean,
+    val captive: Boolean = false,
+    val privateDns: Boolean = false,
+    val hasV4: Boolean = true,
+    val hasV6: Boolean = false,
+)
+
+fun <K> chooseUpstream(active: K?, candidates: Collection<NetState<K>>): NetState<K>? {
+    if (candidates.isEmpty()) return null
+    candidates.firstOrNull { it.key == active && it.validated }?.let { return it }
+    candidates.firstOrNull { it.validated && it.transport == 1 }?.let { return it }
+    candidates.firstOrNull { it.validated && it.transport == 2 }?.let { return it }
+    candidates.firstOrNull { it.validated }?.let { return it }
+    candidates.firstOrNull { it.key == active }?.let { return it }
+    candidates.firstOrNull { it.transport == 1 }?.let { return it }
+    candidates.firstOrNull { it.transport == 2 }?.let { return it }
+    return candidates.first()
 }

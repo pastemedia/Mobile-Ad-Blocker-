@@ -1,0 +1,5 @@
+<resources>
+    <style name="Theme.AdShield" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#F3F7F6</item>
+    </style>
+</resources>

@@ -9,14 +9,17 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalFocusManager
@@ -28,6 +31,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.datastore.preferences.core.emptyPreferences
 import java.io.ByteArrayInputStream
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
@@ -38,26 +42,36 @@ class BrowseActivity : ComponentActivity() {
     private var origin by mutableStateOf("")
     private var notice by mutableStateOf("")
     private var busy by mutableStateOf(false)
+    private var requestUrl by mutableStateOf<String?>(null)
+    private var enabledTab by mutableStateOf(true)
+    private var restoredWebState: Bundle? = null
     private val hits = MutableStateFlow(0)
     private val filters = MutableStateFlow<Filter?>(null)
     @Volatile private var filtering = true
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState != null) {
+            requestUrl = savedInstanceState.getString("requestUrl")
+            address = savedInstanceState.getString("address").orEmpty()
+            origin = savedInstanceState.getString("origin").orEmpty()
+            enabledTab = savedInstanceState.getBoolean("enabledTab", true)
+            filtering = enabledTab
+            restoredWebState = savedInstanceState.getBundle("webState")
+        }
         enableEdgeToEdge()
         setContent {
+            val conf by prefs.data.collectAsState(initial = emptyPreferences())
             val ready by filters.collectAsState()
             val count by hits.collectAsState()
             val focus = LocalFocusManager.current
-            var enabledHere by remember { mutableStateOf(true) }
-            var request by remember { mutableStateOf<String?>(null) }
-            var failure by remember { mutableStateOf<String?>(null) }
-            var attempt by remember { mutableIntStateOf(0) }
-            val stage = browseStage(request, ready != null, browser != null, failure != null)
+            var failure by rememberSaveable { mutableStateOf<String?>(null) }
+            var attempt by rememberSaveable { mutableIntStateOf(0) }
+            val stage = browseStage(requestUrl, ready != null, browser != null, failure != null)
 
             // The initial screen never depends on the WebView provider or disk I/O.
-            LaunchedEffect(request != null, attempt) {
-                if (request == null) return@LaunchedEffect
+            LaunchedEffect(requestUrl != null, attempt) {
+                if (requestUrl == null) return@LaunchedEffect
                 try {
                     withContext(Dispatchers.IO) {
                         prefs.data.collect { p ->
@@ -81,58 +95,71 @@ class BrowseActivity : ComponentActivity() {
                     }
                 }
             }
-            fun home() {
-                request = null
+            fun destroyBrowser() {
+                browser?.let { v ->
+                    v.stopLoading()
+                    v.destroy()
+                }
                 browser = null
+            }
+            fun home() {
+                requestUrl = null
+                restoredWebState = null
+                destroyBrowser()
                 filters.value = null
                 notice = ""
                 failure = null
                 busy = false
                 address = ""
                 origin = ""
-                enabledHere = true
+                enabledTab = true
                 filtering = true
                 hits.value = 0
             }
             fun go(text: String) {
                 val url = destination(text)
                 if (url == null) {
-                    notice = "Enter an HTTPS address or search terms."
+                    notice = "Enter a valid website address or search terms."
                     return
                 }
                 focus.clearFocus()
                 notice = ""
                 address = url
-                browser?.loadUrl(url) ?: run { request = url }
+                browser?.loadUrl(url) ?: run { requestUrl = url }
             }
             BackHandler {
                 val v = browser
                 when {
                     v != null && v.canGoBack() -> v.goBack()
-                    request != null -> home()
+                    requestUrl != null -> home()
                     else -> finish()
                 }
             }
-            MaterialTheme(
-                colorScheme =
-                    if (isSystemInDarkTheme()) darkColorScheme(primary = mint)
-                    else lightColorScheme(primary = green)
-            ) {
+            AdShieldTheme {
                 Surface(Modifier.fillMaxSize()) {
                     Column(Modifier.safeDrawingPadding().imePadding()) {
                         Row(
                             Modifier.fillMaxWidth().padding(horizontal = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            TextButton({ if (request == null) finish() else home() }) {
-                                Text(if (request == null) "Close" else "Home")
+                            TextButton({ if (requestUrl == null) finish() else home() }) {
+                                Text(if (requestUrl == null) "Close" else "Home")
                             }
                             if (stage == BrowseStage.Page) {
                                 OutlinedTextField(
                                     address,
                                     { address = it },
                                     Modifier.weight(1f),
+                                    placeholder = { Text("Website or search") },
                                     singleLine = true,
+                                    trailingIcon =
+                                        if (address.isNotEmpty()) {
+                                            {
+                                                IconButton({ address = "" }) {
+                                                    Icon(Icons.Default.Clear, "Clear address")
+                                                }
+                                            }
+                                        } else null,
                                     keyboardOptions =
                                         KeyboardOptions(
                                             keyboardType = KeyboardType.Uri,
@@ -170,6 +197,17 @@ class BrowseActivity : ComponentActivity() {
                                     },
                                     Modifier.fillMaxWidth(),
                                     label = { Text("Search or enter a website") },
+                                    trailingIcon =
+                                        if (address.isNotEmpty()) {
+                                            {
+                                                IconButton({
+                                                    address = ""
+                                                    notice = ""
+                                                }) {
+                                                    Icon(Icons.Default.Clear, "Clear address")
+                                                }
+                                            }
+                                        } else null,
                                     singleLine = true,
                                     keyboardOptions =
                                         KeyboardOptions(
@@ -215,7 +253,7 @@ class BrowseActivity : ComponentActivity() {
                                 if (stage == BrowseStage.Error) {
                                     Text(failure.orEmpty())
                                     Button({
-                                        browser = null
+                                        destroyBrowser()
                                         filters.value = null
                                         failure = null
                                         attempt++
@@ -231,6 +269,14 @@ class BrowseActivity : ComponentActivity() {
                                 }
                             }
                         } else {
+                            val siteHost = domain(origin)
+                            val allowedSet = conf[allowed].orEmpty()
+                            val exactAllowed = siteHost != null && siteHost in allowedSet
+                            val parentAllowed =
+                                siteHost != null &&
+                                    !exactAllowed &&
+                                    Filter(emptySet(), allowedSet).allowedHost(siteHost)
+                            val siteAllowed = exactAllowed || parentAllowed
                             Row(
                                 Modifier.fillMaxWidth().padding(horizontal = 12.dp),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -241,15 +287,38 @@ class BrowseActivity : ComponentActivity() {
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
-                                TextButton({ browser?.reload() }) { Text("Reload") }
+                                IconButton({ browser?.reload() }) {
+                                    Icon(Icons.Default.Refresh, "Reload")
+                                }
+                                if (siteHost != null) {
+                                    TextButton(
+                                        {
+                                            if (exactAllowed)
+                                                save { it[allowed] = it[allowed].orEmpty() - siteHost }
+                                            else rule(siteHost, true)
+                                            browser?.reload()
+                                        },
+                                        enabled = !parentAllowed,
+                                    ) {
+                                        Text(if (siteAllowed) "Site allowed" else "Allow site")
+                                    }
+                                }
                                 FilterChip(
-                                    enabledHere,
+                                    enabledTab && !siteAllowed,
                                     {
-                                        enabledHere = !enabledHere
-                                        filtering = enabledHere
+                                        enabledTab = !enabledTab
+                                        filtering = enabledTab
                                         browser?.reload()
                                     },
-                                    { Text(if (enabledHere) "$count blocked" else "Ads allowed") },
+                                    {
+                                        Text(
+                                            when {
+                                                !enabledTab -> "Tab paused"
+                                                siteAllowed -> "Ads allowed"
+                                                else -> "$count blocked"
+                                            }
+                                        )
+                                    },
                                 )
                             }
                             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -260,9 +329,15 @@ class BrowseActivity : ComponentActivity() {
                                     color = MaterialTheme.colorScheme.error,
                                 )
                             val current = checkNotNull(browser)
-                            val first = checkNotNull(request)
+                            val first = checkNotNull(requestUrl)
                             AndroidView(
-                                factory = { current.apply { loadUrl(first) } },
+                                factory = {
+                                    current.apply {
+                                        val saved = restoredWebState
+                                        restoredWebState = null
+                                        if (saved != null) restoreState(saved) else loadUrl(first)
+                                    }
+                                },
                                 modifier = Modifier.fillMaxWidth().weight(1f),
                                 onRelease = { v ->
                                     v.stopLoading()
@@ -291,7 +366,7 @@ class BrowseActivity : ComponentActivity() {
                 javaScriptEnabled = true
                 domStorageEnabled = true
                 javaScriptCanOpenWindowsAutomatically = false
-                setSupportMultipleWindows(true)
+                setSupportMultipleWindows(false)
                 setSupportZoom(true)
                 builtInZoomControls = true
                 displayZoomControls = false
@@ -313,6 +388,8 @@ class BrowseActivity : ComponentActivity() {
                     override fun onPageStarted(v: WebView, url: String, icon: Bitmap?) {
                         busy = true
                         notice = ""
+                        hits.value = 0
+                        requestUrl = url
                         address = url
                         origin = android.net.Uri.parse(url).host.orEmpty()
                     }
@@ -322,13 +399,21 @@ class BrowseActivity : ComponentActivity() {
                         url: String,
                         isReload: Boolean,
                     ) {
+                        requestUrl = url
                         address = url
                         origin = android.net.Uri.parse(url).host.orEmpty()
                     }
 
                     override fun onPageFinished(v: WebView, url: String) {
                         busy = false
-                        if (filtering && v.url == url && safeWebUrl(url))
+                        if (
+                            filtering &&
+                                v.url == url &&
+                                safeWebUrl(url) &&
+                                filters.value?.allowedHost(
+                                    android.net.Uri.parse(url).host.orEmpty()
+                                ) != true
+                        )
                             v.evaluateJavascript(hideAds, null)
                     }
 
@@ -350,15 +435,18 @@ class BrowseActivity : ComponentActivity() {
                         if (!filtering) return null
                         val uri = r.url
                         val host = uri.host ?: return null
-                        if (
-                            filters.value?.webBlocked(host, uri.path.orEmpty(), r.isForMainFrame) !=
-                                true
-                        )
+                        val f = filters.value ?: return null
+                        val pageHost =
+                            r.requestHeaders["Referer"]?.let {
+                                runCatching { android.net.Uri.parse(it).host }.getOrNull()
+                            } ?: origin
+                        if (!r.isForMainFrame && pageHost.isNotEmpty() && f.allowedHost(pageHost))
                             return null
+                        if (!f.webBlocked(host, uri.path.orEmpty(), r.isForMainFrame)) return null
                         hits.update { it + 1 }
                         val message =
                             if (r.isForMainFrame)
-                                "Blocked by AdShield. Tap the blocked counter to allow this tab, then reload."
+                                "Blocked by AdShield. Tap Allow site or the blocked counter, then reload."
                             else ""
                         return WebResourceResponse(
                             "text/plain",
@@ -372,6 +460,19 @@ class BrowseActivity : ComponentActivity() {
                 }
         }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString("requestUrl", requestUrl)
+        outState.putString("address", address)
+        outState.putString("origin", origin)
+        outState.putBoolean("enabledTab", enabledTab)
+        browser?.let { v ->
+            val webBundle = Bundle()
+            v.saveState(webBundle)
+            outState.putBundle("webState", webBundle)
+        }
+    }
+
     override fun onPause() {
         browser?.onPause()
         super.onPause()
@@ -380,5 +481,14 @@ class BrowseActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         browser?.onResume()
+    }
+
+    override fun onDestroy() {
+        browser?.let { v ->
+            v.stopLoading()
+            v.destroy()
+        }
+        browser = null
+        super.onDestroy()
     }
 }

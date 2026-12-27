@@ -1,7 +1,9 @@
 package dev.adshield
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
@@ -13,6 +15,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.List
@@ -25,6 +28,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.*
 import androidx.datastore.preferences.core.*
@@ -37,6 +43,31 @@ import kotlinx.coroutines.*
 
 val green = Color(0xFF007B59)
 val mint = Color(0xFF54E4B0)
+
+@Composable
+fun AdShieldTheme(content: @Composable () -> Unit) {
+    val dark = isSystemInDarkTheme()
+    MaterialTheme(
+        colorScheme =
+            if (dark)
+                darkColorScheme(
+                    primary = mint,
+                    onPrimary = Color(0xff003829),
+                    background = Color(0xff0C1716),
+                    surface = Color(0xff142320),
+                    secondaryContainer = Color(0xff234C40),
+                )
+            else
+                lightColorScheme(
+                    primary = green,
+                    background = Color(0xffF3F7F6),
+                    surface = Color.White,
+                    secondaryContainer = Color(0xffC5F4E2),
+                    onSecondaryContainer = Color(0xff004632),
+                ),
+        content = content,
+    )
+}
 
 class MainActivity : ComponentActivity() {
     private val approval =
@@ -59,26 +90,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         schedule(this)
         setContent {
-            val dark = isSystemInDarkTheme()
-            MaterialTheme(
-                colorScheme =
-                    if (dark)
-                        darkColorScheme(
-                            primary = mint,
-                            onPrimary = Color(0xff003829),
-                            background = Color(0xff0C1716),
-                            surface = Color(0xff142320),
-                            secondaryContainer = Color(0xff234C40),
-                        )
-                    else
-                        lightColorScheme(
-                            primary = green,
-                            background = Color(0xffF3F7F6),
-                            surface = Color.White,
-                            secondaryContainer = Color(0xffC5F4E2),
-                            onSecondaryContainer = Color(0xff004632),
-                        )
-            ) {
+            AdShieldTheme {
                 val conf by prefs.data.collectAsState(initial = emptyPreferences())
                 var page by rememberSaveable { mutableIntStateOf(0) }
                 val tabs = listOf("Home", "Apps", "Activity", "Settings")
@@ -128,8 +140,7 @@ class MainActivity : ComponentActivity() {
                                         Build.VERSION.SDK_INT >= 33 &&
                                             checkSelfPermission(
                                                 android.Manifest.permission.POST_NOTIFICATIONS
-                                            ) !=
-                                                android.content.pm.PackageManager.PERMISSION_GRANTED
+                                            ) != PackageManager.PERMISSION_GRANTED
                                     )
                                         notifications.launch(
                                             android.Manifest.permission.POST_NOTIFICATIONS
@@ -171,9 +182,15 @@ fun Hint(s: String) =
 
 @Composable
 fun SwitchLine(s: String, value: Boolean, change: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text(s, Modifier.weight(1f))
-        Switch(value, change)
+    Row(
+        Modifier.fillMaxWidth()
+            .defaultMinSize(minHeight = 48.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .toggleable(value = value, role = Role.Switch, onValueChange = change),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(s, Modifier.weight(1f).padding(end = 12.dp))
+        Switch(value, null)
     }
 }
 
@@ -182,12 +199,28 @@ fun Context.save(edit: (MutablePreferences) -> Unit) {
     appScope.launch { c.prefs.edit { edit(it) } }
 }
 
+internal fun compactCount(n: Long): String =
+    when {
+        n <= 0L -> ""
+        n < 1000L -> n.toString()
+        n < 1_000_000L -> "%.1fk".format(Locale.US, n / 1000.0).replace(".0k", "k")
+        else -> "%.1fM".format(Locale.US, n / 1_000_000.0).replace(".0M", "M")
+    }
+
 @Composable
 fun Home(p: Preferences, start: () -> Unit) {
     val c = LocalContext.current
     val state by status.collectAsState()
     val active = state == Status.Active
     val paused = state == Status.Paused
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(paused) {
+        nowMs = System.currentTimeMillis()
+        while (paused) {
+            delay(1000)
+            nowMs = System.currentTimeMillis()
+        }
+    }
     val tone =
         when {
             active -> MaterialTheme.colorScheme.primary
@@ -205,25 +238,39 @@ fun Home(p: Preferences, start: () -> Unit) {
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         Spacer(Modifier.height(2.dp))
+        val untilMs = p[pause] ?: 0L
+        val leftSec = ((untilMs - nowMs + 999L) / 1000L).coerceAtLeast(0L)
         val label =
             when (state) {
                 Status.Active -> "Protection on"
                 Status.Starting -> "Starting…"
                 Status.Paused ->
-                    "Paused until " +
-                        DateFormat.getTimeInstance(DateFormat.SHORT)
-                            .format(java.util.Date(p[pause] ?: 0))
+                    if (leftSec in 1..119) "Paused • ${leftSec}s left"
+                    else
+                        "Paused until " +
+                            DateFormat.getTimeInstance(DateFormat.SHORT)
+                                .format(java.util.Date(untilMs))
                 Status.Scheduled -> "Outside schedule"
                 Status.Failed -> "Couldn’t start VPN"
                 else -> "Protection off"
             }
+        val actionLabel =
+            when {
+                active || state == Status.Scheduled -> "Stop"
+                paused -> "Resume"
+                else -> "Enable"
+            }
         Box(
-            Modifier.size(174.dp).clip(CircleShape).background(tone.copy(.09f)).clickable(
-                enabled = state != Status.Starting,
-                onClickLabel = if (active || state == Status.Scheduled) "Stop" else "Enable",
-            ) {
-                if (active || state == Status.Scheduled) c.command(STOP) else start()
-            },
+            Modifier.size(174.dp)
+                .clip(CircleShape)
+                .background(tone.copy(.09f))
+                .clickable(
+                    enabled = state != Status.Starting,
+                    role = Role.Button,
+                    onClickLabel = actionLabel,
+                ) {
+                    if (active || state == Status.Scheduled) c.command(STOP) else start()
+                },
             contentAlignment = Alignment.Center,
         ) {
             Box(
@@ -282,10 +329,20 @@ fun Home(p: Preferences, start: () -> Unit) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
                 week.forEach { day ->
                     val n = counts[day.toString()] ?: 0L
+                    val fullDay =
+                        day.dayOfWeek.getDisplayName(TextStyle.FULL, Locale.getDefault())
                     Column(
-                        Modifier.weight(1f),
+                        Modifier.weight(1f).semantics(mergeDescendants = true) {
+                            contentDescription = "$fullDay: $n blocked DNS requests"
+                        },
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
+                        Text(
+                            compactCount(n),
+                            fontSize = 10.sp,
+                            maxLines = 1,
+                            color = LocalContentColor.current.copy(alpha = .72f),
+                        )
                         Box(Modifier.height(74.dp), contentAlignment = Alignment.BottomCenter) {
                             Box(
                                 Modifier.width(20.dp)
@@ -312,52 +369,126 @@ fun Home(p: Preferences, start: () -> Unit) {
     }
 }
 
+private data class AppEntry(val pkg: String, val label: String, val launcher: Boolean)
+
+@SuppressLint("QueryPermissionsNeeded")
 @Composable
 fun Apps(p: Preferences) {
     val c = LocalContext.current
-
     var search by rememberSaveable { mutableStateOf("") }
+    var onlyModified by rememberSaveable { mutableStateOf(false) }
+    var sortByHits by rememberSaveable { mutableStateOf(false) }
+    var showSystem by rememberSaveable { mutableStateOf(false) }
     val apps by
-        produceState<List<Pair<String, String>>?>(null) {
+        produceState<List<AppEntry>?>(null) {
             value =
                 withContext(Dispatchers.IO) {
                     val pm = c.packageManager
-                    pm.queryIntentActivities(
-                            Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER),
-                            0,
-                        )
-                        .map { it.activityInfo.packageName to it.loadLabel(pm).toString() }
-                        .filter { it.first != c.packageName }
-                        .distinctBy { it.first }
-                        .sortedBy { it.second.lowercase() }
+                    val launchers =
+                        pm.queryIntentActivities(
+                                Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER),
+                                0,
+                            )
+                            .associate {
+                                it.activityInfo.packageName to it.loadLabel(pm).toString()
+                            }
+                    pm.getInstalledPackages(PackageManager.GET_PERMISSIONS)
+                        .filter { info ->
+                            info.packageName != c.packageName &&
+                                (info.packageName in launchers ||
+                                    info.requestedPermissions?.contains(
+                                        android.Manifest.permission.INTERNET
+                                    ) == true)
+                        }
+                        .map { info ->
+                            val pkg = info.packageName
+                            val label =
+                                launchers[pkg]
+                                    ?: info.applicationInfo
+                                        ?.loadLabel(pm)
+                                        ?.toString()
+                                        ?.takeIf { it.isNotBlank() }
+                                    ?: pkg
+                            AppEntry(pkg, label, pkg in launchers)
+                        }
+                        .distinctBy { it.pkg }
+                        .sortedBy { it.label.lowercase() }
                 }
         }
     val totals by remember { History.get(c).totals() }.collectAsState(emptyList())
     val counts = remember(totals) { totals.associate { it.app to it.count } }
+    val excludedSet = p[exclusions].orEmpty()
+    val wifiBlocked = p[noWifi].orEmpty()
+    val dataBlocked = p[noData].orEmpty()
+    val modifiedPkgs = excludedSet + wifiBlocked + dataBlocked
     Hint(
         "Switch off a network to block access while the VPN runs. This activates local traffic forwarding and may disrupt connections. Firewall rules override DNS exclusions."
     )
     Hint(
-        "Blocked queries since v2 • Unattributed ${counts["Unattributed"]?:0}. Android often hides DNS ownership."
+        "Blocked queries since v2 • Unattributed ${counts["Unattributed"] ?: 0}. Android often hides DNS ownership."
     )
     OutlinedTextField(
         search,
         { search = it },
-        Modifier.fillMaxWidth().padding(vertical = 12.dp),
+        Modifier.fillMaxWidth().padding(top = 10.dp, bottom = 6.dp),
         label = { Text("Search apps") },
+        trailingIcon =
+            if (search.isNotEmpty()) {
+                {
+                    IconButton({ search = "" }) {
+                        Icon(Icons.Default.Clear, "Clear search")
+                    }
+                }
+            } else null,
         singleLine = true,
     )
+    Row(
+        Modifier.horizontalScroll(rememberScrollState()).padding(bottom = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        FilterChip(
+            onlyModified,
+            { onlyModified = !onlyModified },
+            { Text("Modified (${modifiedPkgs.size})") },
+        )
+        FilterChip(
+            sortByHits,
+            { sortByHits = !sortByHits },
+            { Text("Most blocked") },
+        )
+        FilterChip(
+            showSystem,
+            { showSystem = !showSystem },
+            { Text("System apps") },
+        )
+    }
     val results =
-        apps.orEmpty().filter {
-            it.second.contains(search, true) || it.first.contains(search, true)
-        }
+        apps
+            .orEmpty()
+            .filter { entry ->
+                (showSystem || entry.launcher || entry.pkg in modifiedPkgs) &&
+                    (!onlyModified || entry.pkg in modifiedPkgs) &&
+                    (entry.label.contains(search, true) || entry.pkg.contains(search, true))
+            }
+            .let { list ->
+                if (sortByHits)
+                    list.sortedWith(
+                        compareByDescending<AppEntry> { counts[it.pkg] ?: 0L }
+                            .thenBy { it.label.lowercase() }
+                    )
+                else list
+            }
     if (apps == null) CircularProgressIndicator()
     else if (results.isEmpty()) Hint("No matching apps")
     LazyColumn {
-        items(results, key = { it.first }) { (pkg, name) ->
+        items(results, key = { it.pkg }) { entry ->
+            val pkg = entry.pkg
             Column(Modifier.padding(vertical = 8.dp)) {
-                Title(name)
-                Hint("${counts[pkg]?:0} blocked DNS requests")
+                Title(entry.label)
+                Hint(
+                    "${counts[pkg] ?: 0} blocked DNS requests" +
+                        if (!entry.launcher) " • System" else ""
+                )
                 Row(
                     Modifier.horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -394,6 +525,7 @@ fun Context.rule(name: String, permit: Boolean) = save {
 fun ActivityLog(p: Preferences) {
     val c = LocalContext.current
     val enabledLog = p[logging] == true
+    var query by rememberSaveable { mutableStateOf("") }
     val hits by remember { History.get(c).recent() }.collectAsState(emptyList())
     val now by
         produceState(System.currentTimeMillis()) {
@@ -403,6 +535,22 @@ fun ActivityLog(p: Preferences) {
             }
         }
     val visible = hits.filter { it.time > now - 86400000 }
+    var appNames by remember { mutableStateOf(emptyMap<String, String>()) }
+    LaunchedEffect(visible) {
+        val pkgs = visible.mapNotNull { it.app }.filter { it != "Unattributed" }.toSet()
+        appNames =
+            if (pkgs.isEmpty()) emptyMap()
+            else
+                withContext(Dispatchers.IO) {
+                    val pm = c.packageManager
+                    pkgs.associateWith { pkg ->
+                        runCatching {
+                                pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
+                            }
+                            .getOrDefault(pkg)
+                    }
+                }
+    }
     SwitchLine("Record blocked domains", enabledLog) { on ->
         c.save { it[logging] = on }
         if (!on) appScope.launch { History.get(c).prune(Long.MAX_VALUE) }
@@ -410,24 +558,68 @@ fun ActivityLog(p: Preferences) {
     Hint(
         "Optional local history for the last 24 hours. Turning it off clears the history. Daily totals stay on your device."
     )
-    Spacer(Modifier.height(16.dp))
+    Spacer(Modifier.height(12.dp))
     if (enabledLog && visible.isEmpty()) Title("No blocked domains yet")
-    if (enabledLog)
+    if (enabledLog && visible.isNotEmpty()) {
+        OutlinedTextField(
+            query,
+            { query = it },
+            Modifier.fillMaxWidth().padding(bottom = 8.dp),
+            label = { Text("Search domains or apps") },
+            trailingIcon =
+                if (query.isNotEmpty()) {
+                    {
+                        IconButton({ query = "" }) {
+                            Icon(Icons.Default.Clear, "Clear search")
+                        }
+                    }
+                } else null,
+            singleLine = true,
+        )
+        val allowedSet = p[allowed].orEmpty()
+        val allowMatcher = remember(allowedSet) { Filter(emptySet(), allowedSet) }
+        val filtered =
+            visible.filter { h ->
+                val appLabel = h.app?.let { appNames[it] ?: it }.orEmpty()
+                h.host.contains(query, true) ||
+                    appLabel.contains(query, true) ||
+                    h.app.orEmpty().contains(query, true)
+            }
+        if (filtered.isEmpty()) Hint("No matching entries")
         LazyColumn {
-            items(visible, key = { it.id }) { h ->
+            items(filtered, key = { it.id }) { h ->
+                val appLabel =
+                    h.app?.let { if (it == "Unattributed") it else (appNames[it] ?: it) }
+                        ?: "Unattributed"
+                val timeText = DateFormat.getTimeInstance().format(java.util.Date(h.time))
+                val exactPermit = h.host in allowedSet
+                val parentPermit = !exactPermit && allowMatcher.allowedHost(h.host)
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f).padding(vertical = 8.dp)) {
                         Text(h.host)
-                        Hint(DateFormat.getTimeInstance().format(java.util.Date(h.time)))
+                        Hint("$appLabel • $timeText")
                     }
-                    val permit = h.host in p[allowed].orEmpty()
-                    TextButton({ c.rule(h.host, true) }, enabled = !permit) {
-                        Text(if (permit) "Allowed" else "Allow")
+                    TextButton(
+                        {
+                            if (exactPermit)
+                                c.save { it[allowed] = it[allowed].orEmpty() - h.host }
+                            else c.rule(h.host, true)
+                        },
+                        enabled = !parentPermit,
+                    ) {
+                        Text(
+                            when {
+                                exactPermit -> "Allowed • Undo"
+                                parentPermit -> "Allowed"
+                                else -> "Allow"
+                            }
+                        )
                     }
                 }
                 HorizontalDivider()
             }
         }
+    }
 }
 
 @Composable
@@ -435,6 +627,13 @@ fun Settings(p: Preferences) {
     val c = LocalContext.current
     var input by rememberSaveable { mutableStateOf("") }
     var invalid by rememberSaveable { mutableStateOf(false) }
+    val manualRefresh by
+        remember { WorkManager.getInstance(c).getWorkInfosForUniqueWorkFlow("manual") }
+            .collectAsState(emptyList())
+    val refreshing =
+        manualRefresh.any {
+            it.state == WorkInfo.State.RUNNING || it.state == WorkInfo.State.ENQUEUED
+        }
     Column(
         Modifier.verticalScroll(rememberScrollState()).padding(bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -451,18 +650,23 @@ fun Settings(p: Preferences) {
                         "Updated " + DateFormat.getDateTimeInstance().format(java.util.Date(it))
                     } ?: "Bundled list")
             )
-            if (p[updateError] == true) Hint("Update failed. Previous list retained.")
+            if (refreshing) LinearProgressIndicator(Modifier.fillMaxWidth())
+            if (p[updateError] == true && !refreshing)
+                Hint("Update failed. Previous list retained.")
             Row {
-                TextButton({
-                    val request =
-                        OneTimeWorkRequestBuilder<Refresh>()
-                            .setInputData(workDataOf("manual" to true))
-                            .build()
-                    WorkManager.getInstance(c)
-                        .enqueueUniqueWork("manual", ExistingWorkPolicy.KEEP, request)
-                    Toast.makeText(c, "Update requested", Toast.LENGTH_SHORT).show()
-                }) {
-                    Text("Update now")
+                TextButton(
+                    {
+                        val request =
+                            OneTimeWorkRequestBuilder<Refresh>()
+                                .setInputData(workDataOf("manual" to true))
+                                .build()
+                        WorkManager.getInstance(c)
+                            .enqueueUniqueWork("manual", ExistingWorkPolicy.KEEP, request)
+                        Toast.makeText(c, "Updating blocklists…", Toast.LENGTH_SHORT).show()
+                    },
+                    enabled = !refreshing,
+                ) {
+                    Text(if (refreshing) "Updating…" else "Update now")
                 }
                 TextButton({
                     runCatching {
@@ -490,6 +694,17 @@ fun Settings(p: Preferences) {
                 Modifier.fillMaxWidth(),
                 singleLine = true,
                 label = { Text("example.com") },
+                trailingIcon =
+                    if (input.isNotEmpty()) {
+                        {
+                            IconButton({
+                                input = ""
+                                invalid = false
+                            }) {
+                                Icon(Icons.Default.Clear, "Clear domain")
+                            }
+                        }
+                    } else null,
                 isError = invalid,
             )
             if (invalid)

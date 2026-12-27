@@ -30,7 +30,12 @@ val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 @Entity data class Daily(@PrimaryKey val day: String, val count: Long)
 
 @Entity
-data class Hit(@PrimaryKey(autoGenerate = true) val id: Long = 0, val time: Long, val host: String)
+data class Hit(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val time: Long,
+    val host: String,
+    val app: String? = null,
+)
 
 @Entity data class AppCount(@PrimaryKey val app: String, val count: Long)
 
@@ -65,13 +70,13 @@ abstract class Stats {
         add(Daily(day, 0))
         increment(day)
         if (host != null) {
-            log(Hit(time = System.currentTimeMillis(), host = host))
+            log(Hit(time = System.currentTimeMillis(), host = host, app = app))
             prune()
         }
     }
 }
 
-@Database(entities = [Daily::class, Hit::class, AppCount::class], version = 2, exportSchema = false)
+@Database(entities = [Daily::class, Hit::class, AppCount::class], version = 3, exportSchema = false)
 abstract class History : RoomDatabase() {
     abstract fun stats(): Stats
 
@@ -90,7 +95,12 @@ abstract class History : RoomDatabase() {
                                         "CREATE TABLE AppCount (app TEXT NOT NULL PRIMARY KEY, count INTEGER NOT NULL)"
                                     )
                                 }
-                            }
+                            },
+                            object : Migration(2, 3) {
+                                override fun migrate(db: SupportSQLiteDatabase) {
+                                    db.execSQL("ALTER TABLE Hit ADD COLUMN app TEXT")
+                                }
+                            },
                         )
                         .build()
             instance = db

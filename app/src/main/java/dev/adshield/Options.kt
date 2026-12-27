@@ -96,14 +96,15 @@ fun Context.cachedLists(key: Pair<Long, List<String>>): Set<String> {
 }
 
 private fun Context.loadLists(selected: List<String>): Set<String> {
-    val merged = HashSet<String>()
+    var merged: MutableSet<String>? = null
     for (name in selected) {
         val f = File(filesDir, "$name.txt")
         val data =
             if (f.exists()) runCatching { Filter.parse(f.inputStream()) }.getOrNull() else null
         val entries = data ?: Filter.parse(assets.open("$name.txt"))
         if (selected.size == 1) return entries
-        merged.addAll(entries)
+        if (merged == null) merged = (entries as? HashSet<String>) ?: HashSet(entries)
+        else merged.addAll(entries)
     }
-    return merged
+    return merged ?: emptySet()
 }

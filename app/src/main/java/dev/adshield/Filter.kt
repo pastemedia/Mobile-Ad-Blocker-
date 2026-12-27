@@ -40,12 +40,15 @@ class Filter(
 
     companion object {
         fun parse(stream: InputStream): Set<String> {
-            val names = HashSet<String>()
+            var names = HashSet<String>()
             var expected = 0
             stream.bufferedReader().useLines { lines ->
                 lines.forEach { line ->
-                    if (line.startsWith("# Number of entries:"))
+                    if (line.startsWith("# Number of entries:")) {
                         expected = line.substringAfter(':').trim().toInt()
+                        if (names.isEmpty() && expected in 50000..500000)
+                            names = HashSet(expected * 4 / 3 + 16)
+                    }
                     if (line.isNotBlank() && !line.startsWith('#')) {
                         require(
                             line.length in 3..253 &&
