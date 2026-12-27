@@ -31,6 +31,9 @@ data class FlowKey(val proto: Int, val src: InetSocketAddress, val dst: InetSock
     val virtual
         get() = dst.address == v4 || dst.address == v6
 
+    val tunSelf
+        get() = dst.address == selfV4 || dst.address == selfV6
+
     val suspicious
         get() =
             (!virtual && dst.port == 53) ||
@@ -38,6 +41,8 @@ data class FlowKey(val proto: Int, val src: InetSocketAddress, val dst: InetSock
                 (dst.port == 443 && dst.address in known)
 
     companion object {
+        val selfV4 = InetAddress.getByName("10.111.222.1")
+        val selfV6 = InetAddress.getByName("fd77:ad::1")
         val v4 = InetAddress.getByName("10.111.222.2")
         val v6 = InetAddress.getByName("fd77:ad::2")
         val known =
@@ -47,10 +52,19 @@ data class FlowKey(val proto: Int, val src: InetSocketAddress, val dst: InetSock
                     "8.8.8.8",
                     "8.8.4.4",
                     "9.9.9.9",
+                    "149.112.112.112",
+                    "208.67.222.222",
+                    "208.67.220.220",
+                    "94.140.14.14",
+                    "94.140.15.15",
                     "2606:4700:4700::1111",
                     "2606:4700:4700::1001",
                     "2001:4860:4860::8888",
                     "2001:4860:4860::8844",
+                    "2620:fe::fe",
+                    "2620:fe::9",
+                    "2620:119:35::35",
+                    "2a10:50c0::ad1:ff",
                 )
                 .map { InetAddress.getByName(it) }
                 .toSet()
@@ -92,8 +106,7 @@ fun denyPacket(
 ): Boolean {
     if (denyFlow(uid, blocked, flow.dns)) return true
     if (riskyPortBlock && (flow.dst.port in riskyPorts || flow.src.port in riskyPorts)) return true
-    if (strictDnsBlock && ((!flow.virtual && flow.dst.port == 53) || flow.dst.port == 853))
-        return true
+    if (strictDnsBlock && flow.suspicious) return true
     return false
 }
 

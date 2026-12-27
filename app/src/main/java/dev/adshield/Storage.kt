@@ -84,7 +84,7 @@ abstract class History : RoomDatabase() {
         private var instance: History? = null
 
         @Synchronized
-        fun get(c: Context): Stats {
+        private fun database(c: Context): History {
             val db =
                 instance
                     ?: Room.databaseBuilder(c.applicationContext, History::class.java, "history")
@@ -102,9 +102,29 @@ abstract class History : RoomDatabase() {
                                 }
                             },
                         )
+                        .addCallback(
+                            object : Callback() {
+                                override fun onOpen(db: SupportSQLiteDatabase) {
+                                    super.onOpen(db)
+                                    runCatching { db.query("PRAGMA secure_delete = ON").close() }
+                                }
+                            }
+                        )
                         .build()
             instance = db
-            return db.stats()
+            return db
+        }
+
+        fun get(c: Context): Stats = database(c).stats()
+
+        suspend fun wipeHits(c: Context) {
+            val db = database(c)
+            db.stats().prune(Long.MAX_VALUE)
+            runCatching {
+                val sql = db.openHelper.writableDatabase
+                sql.query("PRAGMA wal_checkpoint(TRUNCATE)").close()
+                sql.execSQL("VACUUM")
+            }
         }
     }
 }
@@ -158,16 +178,18 @@ class Refresh(c: Context, p: WorkerParameters) : CoroutineWorker(c, p) {
                 for (name in selected) {
                     val temp = File.createTempFile("list", ".tmp", c.filesDir)
                     try {
-                        URL(
-                                "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/${lists.getValue(name)}-onlydomains.txt"
-                            )
-                            .openConnection()
-                            .apply {
-                                connectTimeout = 12000
-                                readTimeout = 20000
-                            }
-                            .getInputStream()
-                            .use { input ->
+                        val conn =
+                            URL(
+                                    "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/${lists.getValue(name)}-onlydomains.txt"
+                                )
+                                .openConnection(java.net.Proxy.NO_PROXY)
+                                as javax.net.ssl.HttpsURLConnection
+                        try {
+                            conn.connectTimeout = 12000
+                            conn.readTimeout = 20000
+                            conn.instanceFollowRedirects = false
+                            require(conn.responseCode == 200)
+                            conn.inputStream.use { input ->
                                 temp.outputStream().use { out ->
                                     val buf = ByteArray(16384)
                                     var total = 0
@@ -180,6 +202,9 @@ class Refresh(c: Context, p: WorkerParameters) : CoroutineWorker(c, p) {
                                     }
                                 }
                             }
+                        } finally {
+                            conn.disconnect()
+                        }
                         Filter.parse(temp.inputStream())
                         check(temp.renameTo(File(c.filesDir, "$name.txt")))
                     } finally {

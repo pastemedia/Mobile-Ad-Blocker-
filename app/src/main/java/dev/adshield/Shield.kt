@@ -499,7 +499,9 @@ class Shield : VpnService() {
                         if (
                             handle != 0L &&
                                 !flow.virtual &&
+                                !flow.tunSelf &&
                                 !flow.dst.address.isLoopbackAddress &&
+                                !flow.dst.address.isLinkLocalAddress &&
                                 !flow.dst.address.isMulticastAddress &&
                                 !flow.dst.address.isAnyLocalAddress
                         )

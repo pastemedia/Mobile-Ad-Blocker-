@@ -123,9 +123,9 @@ func (r *relay) udp(req *udp.ForwarderRequest) {
 		stop := context.AfterFunc(r.ctx, func() { peer.Close() })
 		defer stop()
 		copyPackets := func(dst, src net.Conn) {
-			buf := make([]byte, 65535)
+			buf := make([]byte, 2048)
 			for {
-				src.SetReadDeadline(time.Now().Add(90 * time.Second))
+				src.SetReadDeadline(time.Now().Add(30 * time.Second))
 				n, err := src.Read(buf)
 				if err != nil {
 					return

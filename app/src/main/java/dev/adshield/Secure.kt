@@ -176,15 +176,53 @@ fun encrypted(network: Network, q: Question, mode: String, preferV6: Boolean = f
 private const val REPO = "pastemedia/Mobile-Ad-Blocker-"
 
 private fun fetch(url: String): InputStream {
-    val c = URL(url).openConnection() as HttpsURLConnection
+    val c = URL(url).openConnection(Proxy.NO_PROXY) as HttpsURLConnection
     c.setRequestProperty("User-Agent", "AdShield-Android")
     c.connectTimeout = 12000
     c.readTimeout = 30000
     return c.inputStream
 }
 
+internal fun hasApkSigningBlockV2OrV3(file: File): Boolean {
+    val len = file.length()
+    if (len < 64L) return false
+    return runCatching {
+            RandomAccessFile(file, "r").use { raf ->
+                val tailSize = minOf(len, 65557L).toInt()
+                val tail = ByteArray(tailSize)
+                raf.seek(len - tailSize)
+                raf.readFully(tail)
+                var eocdPos = -1
+                for (i in tail.size - 22 downTo 0) {
+                    if (
+                        tail[i] == 0x50.toByte() &&
+                            tail[i + 1] == 0x4B.toByte() &&
+                            tail[i + 2] == 0x05.toByte() &&
+                            tail[i + 3] == 0x06.toByte()
+                    ) {
+                        eocdPos = i
+                        break
+                    }
+                }
+                if (eocdPos < 0) return@use false
+                val cdOffset =
+                    (tail[eocdPos + 16].toLong() and 0xFF) or
+                        ((tail[eocdPos + 17].toLong() and 0xFF) shl 8) or
+                        ((tail[eocdPos + 18].toLong() and 0xFF) shl 16) or
+                        ((tail[eocdPos + 19].toLong() and 0xFF) shl 24)
+                if (cdOffset < 32L || cdOffset > len) return@use false
+                val magic = ByteArray(16)
+                raf.seek(cdOffset - 16L)
+                raf.readFully(magic)
+                String(magic, Charsets.US_ASCII) == "APK Sig Block 42"
+            }
+        }
+        .getOrDefault(false)
+}
+
 @Suppress("DEPRECATION")
 fun Context.verifyApk(file: File): String {
+    require(hasApkSigningBlockV2OrV3(file)) { "Missing APK Signature Scheme v2/v3 block" }
     val pm = packageManager
     val me = pm.getPackageInfo(packageName, PackageManager.GET_SIGNING_CERTIFICATES)
     val next =
@@ -220,6 +258,7 @@ class ReleaseCheck(c: Context, p: WorkerParameters) : CoroutineWorker(c, p) {
                     c.prefs.edit {
                         it[updateMessage] = "No newer stable release • " + java.time.LocalDate.now()
                         it.remove(updatePath)
+                        it.remove(updateSha256)
                     }
                     return@withContext Result.success()
                 }
@@ -236,10 +275,8 @@ class ReleaseCheck(c: Context, p: WorkerParameters) : CoroutineWorker(c, p) {
                         file.outputStream().use { stream.copyBounded(it, 100000000) }
                     }
                 }
-                require(
-                    "sha256:" + hash.digest().joinToString("") { "%02x".format(it) } ==
-                        asset.getString("digest")
-                )
+                val hexDigest = hash.digest().joinToString("") { "%02x".format(it) }
+                require("sha256:$hexDigest" == asset.getString("digest"))
                 val version = c.verifyApk(file)
                 require(tag == "v$version")
                 val ready = File(c.cacheDir, "verified.apk")
@@ -247,6 +284,7 @@ class ReleaseCheck(c: Context, p: WorkerParameters) : CoroutineWorker(c, p) {
                 check(file.renameTo(ready))
                 c.prefs.edit {
                     it[updatePath] = ready.name
+                    it[updateSha256] = hexDigest
                     it[updateMessage] = "Version $version • signature verified"
                 }
                 Result.success()
@@ -254,7 +292,10 @@ class ReleaseCheck(c: Context, p: WorkerParameters) : CoroutineWorker(c, p) {
                 val existing = File(c.cacheDir, "verified.apk").exists()
                 c.prefs.edit {
                     it[updateMessage] = "Couldn’t reach GitHub. Retry later."
-                    if (!existing) it.remove(updatePath)
+                    if (!existing) {
+                        it.remove(updatePath)
+                        it.remove(updateSha256)
+                    }
                 }
                 Result.failure()
             } catch (e: Exception) {
@@ -262,6 +303,7 @@ class ReleaseCheck(c: Context, p: WorkerParameters) : CoroutineWorker(c, p) {
                 c.prefs.edit {
                     it[updateMessage] = "Release verification failed. APK rejected."
                     it.remove(updatePath)
+                    it.remove(updateSha256)
                 }
                 Result.failure()
             } finally {

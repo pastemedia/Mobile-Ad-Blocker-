@@ -7,12 +7,14 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.os.Build
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.InputStream
+import java.io.RandomAccessFile
 import java.security.MessageDigest
-import java.security.cert.X509Certificate
-import java.io.ByteArrayInputStream
 import java.security.cert.CertificateFactory
+import java.security.cert.X509Certificate
+import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
 
 data class FileScanReport(
@@ -75,27 +77,88 @@ private val executableExtensions =
 private val decoyExtensions =
     setOf("pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "jpg", "jpeg", "png", "mp4", "mp3", "txt")
 
-private fun detectHeaderFormat(header: ByteArray, read: Int): String {
-    if (read >= 4 && header[0] == 0x50.toByte() && header[1] == 0x4B.toByte() &&
-        header[2] == 0x03.toByte() && header[3] == 0x04.toByte()
-    ) return "ZIP/APK"
-    if (read >= 4 && header[0] == 0x64.toByte() && header[1] == 0x65.toByte() &&
-        header[2] == 0x78.toByte() && header[3] == 0x0A.toByte()
-    ) return "DEX"
-    if (read >= 4 && header[0] == 0x7F.toByte() && header[1] == 0x45.toByte() &&
-        header[2] == 0x4C.toByte() && header[3] == 0x46.toByte()
-    ) return "ELF"
-    if (read >= 2 && header[0] == 0x4D.toByte() && header[1] == 0x5A.toByte()) return "PE/EXE"
-    if (read >= 5 && String(header, 0, 5, Charsets.US_ASCII) == "%PDF-") return "PDF"
-    if (read >= 2 && header[0] == '#'.code.toByte() && header[1] == '!'.code.toByte()) return "SCRIPT"
-    if (read >= 4 && header[0] == 0x89.toByte() && header[1] == 0x50.toByte() &&
-        header[2] == 0x4E.toByte() && header[3] == 0x47.toByte()
-    ) return "PNG"
-    if (read >= 3 && header[0] == 0xFF.toByte() && header[1] == 0xD8.toByte() &&
-        header[2] == 0xFF.toByte()
-    ) return "JPEG"
-    return "DATA"
+private fun detectHeaderFormat(header: ByteArray, read: Int): Pair<String, Int> {
+    if (
+        read >= 4 &&
+            header[0] == 0x50.toByte() &&
+            header[1] == 0x4B.toByte() &&
+            header[2] == 0x03.toByte() &&
+            header[3] == 0x04.toByte()
+    ) return "ZIP/APK" to 0
+    if (
+        read >= 4 &&
+            header[0] == 0x64.toByte() &&
+            header[1] == 0x65.toByte() &&
+            header[2] == 0x78.toByte() &&
+            header[3] == 0x0A.toByte()
+    ) return "DEX" to 0
+    if (
+        read >= 4 &&
+            header[0] == 0x7F.toByte() &&
+            header[1] == 0x45.toByte() &&
+            header[2] == 0x4C.toByte() &&
+            header[3] == 0x46.toByte()
+    ) return "ELF" to 0
+    if (read >= 2 && header[0] == 0x4D.toByte() && header[1] == 0x5A.toByte()) return "PE/EXE" to 0
+    if (read >= 2 && header[0] == '#'.code.toByte() && header[1] == '!'.code.toByte())
+        return "SCRIPT" to 0
+    // PDF spec allows %PDF- anywhere within the first 1024 bytes.
+    val pdfScanLimit = minOf(read, 1024)
+    if (pdfScanLimit >= 5) {
+        val prefix = String(header, 0, pdfScanLimit, Charsets.ISO_8859_1)
+        val idx = prefix.indexOf("%PDF-")
+        if (idx >= 0) return "PDF" to idx
+    }
+    if (
+        read >= 4 &&
+            header[0] == 0x89.toByte() &&
+            header[1] == 0x50.toByte() &&
+            header[2] == 0x4E.toByte() &&
+            header[3] == 0x47.toByte()
+    ) return "PNG" to 0
+    if (
+        read >= 3 &&
+            header[0] == 0xFF.toByte() &&
+            header[1] == 0xD8.toByte() &&
+            header[2] == 0xFF.toByte()
+    ) return "JPEG" to 0
+    return "DATA" to 0
 }
+
+private fun hasTrailingZipCentralDir(file: File): Boolean {
+    val len = file.length()
+    if (len < 22L) return false
+    return runCatching {
+            RandomAccessFile(file, "r").use { raf ->
+                val tailSize = minOf(len, 65557L).toInt()
+                val buf = ByteArray(tailSize)
+                raf.seek(len - tailSize)
+                raf.readFully(buf)
+                for (i in buf.size - 22 downTo 0) {
+                    if (
+                        buf[i] == 0x50.toByte() &&
+                            buf[i + 1] == 0x4B.toByte() &&
+                            buf[i + 2] == 0x05.toByte() &&
+                            buf[i + 3] == 0x06.toByte()
+                    ) {
+                        return@use true
+                    }
+                }
+                false
+            }
+        }
+        .getOrDefault(false)
+}
+
+private val pdfHexEscapeRegex = Regex("""#([0-9A-Fa-f]{2})""")
+
+internal fun decodePdfNames(text: String): String =
+    if ('#' !in text) text
+    else
+        pdfHexEscapeRegex.replace(text) { m ->
+            val code = m.groupValues[1].toInt(16)
+            if (code in 32..126) code.toChar().toString() else m.value
+        }
 
 private fun extractPrintableSample(bytes: ByteArray, limit: Int = bytes.size): String {
     val sb = StringBuilder(minOf(limit, 65536))
@@ -121,29 +184,58 @@ private fun extractPrintableSample(bytes: ByteArray, limit: Int = bytes.size): S
     return sb.toString()
 }
 
+private val embeddedUrlRegex =
+    Regex("""https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]{4,200}""")
+
 private fun inspectUrlsInText(
     text: String,
     threatFilter: Filter?,
     highFindings: MutableList<String>,
     mediumFindings: MutableList<String>,
+    seenUrls: MutableSet<String> = HashSet(),
 ) {
     val urls =
-        Regex("""https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]{4,200}""")
+        embeddedUrlRegex
             .findAll(text)
             .map { it.value.trimEnd('.', ',', ';', ')', ']', '\'', '"') }
-            .distinct()
-            .take(40)
+            .filter { seenUrls.size < 120 && seenUrls.add(it) }
             .toList()
     for (u in urls) {
         val verdict = assessPhishing(u, threatFilter)
         if (verdict.level == RiskLevel.High) {
             val detail = verdict.reasons.firstOrNull() ?: "Suspicious embedded URL"
-            highFindings.add("Embedded threat URL (${verdict.host.ifEmpty { u.take(48) }}): $detail")
-            if (highFindings.size >= 6) return
-        } else if (verdict.level == RiskLevel.Medium && mediumFindings.size < 4) {
+            highFindings.add(
+                "Embedded threat URL (${verdict.host.ifEmpty { u.take(48) }}): $detail"
+            )
+            if (highFindings.size >= 8) return
+        } else if (verdict.level == RiskLevel.Medium && mediumFindings.size < 5) {
             mediumFindings.add("Embedded URL warning (${verdict.host}): ${verdict.reasons.first()}")
         }
     }
+}
+
+private fun streamScanBinaryTokens(
+    input: InputStream,
+    maxBytesToRead: Long,
+    threatFilter: Filter?,
+    high: MutableList<String>,
+    medium: MutableList<String>,
+    seenUrls: MutableSet<String>,
+    onWindow: (String) -> Unit,
+): Long {
+    val buf = ByteArray(16384)
+    var carry = ""
+    var totalRead = 0L
+    while (totalRead < maxBytesToRead) {
+        val n = input.read(buf)
+        if (n < 0) break
+        totalRead += n
+        val chunk = carry + String(buf, 0, n, Charsets.ISO_8859_1)
+        onWindow(chunk)
+        inspectUrlsInText(chunk, threatFilter, high, medium, seenUrls)
+        carry = if (chunk.length > 256) chunk.takeLast(256) else chunk
+    }
+    return totalRead
 }
 
 fun scanFile(file: File, displayName: String = file.name, threatFilter: Filter? = null): FileScanReport {
@@ -168,8 +260,6 @@ fun scanFile(file: File, displayName: String = file.name, threatFilter: Filter? 
     val digest = MessageDigest.getInstance("SHA-256")
     val head = ByteArray(65536)
     var headLen = 0
-    val pdfWindow = ByteArray(262144)
-    var pdfLen = 0
 
     file.inputStream().use { input ->
         val buf = ByteArray(16384)
@@ -182,71 +272,99 @@ fun scanFile(file: File, displayName: String = file.name, threatFilter: Filter? 
                 buf.copyInto(head, headLen, 0, copy)
                 headLen += copy
             }
-            if (pdfLen < pdfWindow.size) {
-                val copy = minOf(n, pdfWindow.size - pdfLen)
-                buf.copyInto(pdfWindow, pdfLen, 0, copy)
-                pdfLen += copy
-            }
         }
     }
 
     val sha256 = digest.digest().joinToString("") { "%02x".format(it) }
-    val format = detectHeaderFormat(head, headLen)
+    val (baseFormat, headerOffset) = detectHeaderFormat(head, headLen)
+    val trailingZip = hasTrailingZipCentralDir(file)
+    val isPolyglotZip = trailingZip && baseFormat != "ZIP/APK"
+    val format = if (isPolyglotZip) "POLYGLOT($baseFormat+ZIP)" else baseFormat
     val headSample = String(head, 0, headLen, Charsets.ISO_8859_1)
 
     if (sha256 == EICAR_SHA256 || headSample.contains(eicarToken)) {
         high.add("EICAR antivirus test signature detected (scanner verification payload).")
     }
 
-    // Check extension vs magic-byte mismatch
-    if (ext in passiveExtensions && format in setOf("ZIP/APK", "DEX", "ELF", "PE/EXE", "SCRIPT")) {
-        high.add("Disguised payload: filename ends with '.$ext' but binary header is $format.")
-    }
-    if (format in setOf("DEX", "ELF", "PE/EXE") && ext !in setOf("so", "dex", "exe", "dll")) {
-        high.add("Raw executable binary ($format) detected inside '$safeName'.")
+    if (isPolyglotZip) {
+        high.add(
+            "Polyglot / prepended-header archive detected ('$baseFormat' header with trailing ZIP Central Directory — 'Janus' evasion pattern)."
+        )
     }
 
-    // Deep inspection by format
-    when (format) {
-        "ZIP/APK" -> inspectZipOrApk(file, ext, size, threatFilter, high, medium)
-        "PDF" -> {
-            val pdfText = String(pdfWindow, 0, pdfLen, Charsets.ISO_8859_1)
-            if (Regex("""/(?:JavaScript|JS)\b""").containsMatchIn(pdfText)) {
-                high.add("PDF contains embedded /JavaScript active code.")
+    if (baseFormat == "PDF" && headerOffset > 0) {
+        medium.add("PDF header is offset by $headerOffset leading bytes.")
+    }
+
+    // Check extension vs magic-byte mismatch
+    val effectiveFormats =
+        if (isPolyglotZip) setOf(baseFormat, "ZIP/APK") else setOf(baseFormat)
+    if (
+        ext in passiveExtensions &&
+            effectiveFormats.any { it in setOf("ZIP/APK", "DEX", "ELF", "PE/EXE", "SCRIPT") }
+    ) {
+        high.add("Disguised payload: filename ends with '.$ext' but binary container is $format.")
+    }
+    if (baseFormat in setOf("DEX", "ELF", "PE/EXE") && ext !in setOf("so", "dex", "exe", "dll")) {
+        high.add("Raw executable binary ($baseFormat) detected inside '$safeName'.")
+    }
+
+    val seenUrls = HashSet<String>()
+
+    // Full-stream PDF inspection (including #XX hex-escaped PDF Name tokens across the entire file)
+    if ("PDF" in effectiveFormats) {
+        var foundJs = false
+        var foundLaunch = false
+        var foundEmbed = false
+        file.inputStream().buffered().use { pdfStream ->
+            streamScanBinaryTokens(pdfStream, 150_000_000L, threatFilter, high, medium, seenUrls) {
+                rawWindow ->
+                val decoded = decodePdfNames(rawWindow)
+                if (!foundJs && Regex("""/(?:JavaScript|JS)\b""").containsMatchIn(decoded)) {
+                    foundJs = true
+                    high.add("PDF contains embedded /JavaScript active code.")
+                }
+                if (!foundLaunch && Regex("""/Launch\b""").containsMatchIn(decoded)) {
+                    foundLaunch = true
+                    high.add("PDF contains a /Launch external command trigger.")
+                }
+                if (!foundEmbed && Regex("""/EmbeddedFiles?\b""").containsMatchIn(decoded)) {
+                    foundEmbed = true
+                    medium.add("PDF carries embedded file attachments.")
+                }
             }
-            if (Regex("""/Launch\b""").containsMatchIn(pdfText)) {
-                high.add("PDF contains a /Launch external command trigger.")
-            }
-            if (Regex("""/EmbeddedFiles?\b""").containsMatchIn(pdfText)) {
-                medium.add("PDF carries embedded file attachments.")
-            }
-            inspectUrlsInText(extractPrintableSample(pdfWindow, pdfLen), threatFilter, high, medium)
         }
-        "SCRIPT" -> {
-            medium.add("Executable shell/interpreter script header ('#!').")
-            if (Regex("""\b(?:su\s+-c|chmod\s+\+x|curl\s+.*\|\s*sh|wget\s+.*\|\s*sh)\b""")
+    }
+
+    if ("ZIP/APK" in effectiveFormats) {
+        inspectZipOrApk(file, ext, size, threatFilter, high, medium, seenUrls)
+    } else if (baseFormat == "SCRIPT") {
+        medium.add("Executable shell/interpreter script header ('#!').")
+        if (
+            Regex("""\b(?:su\s+-c|chmod\s+\+x|curl\s+.*\|\s*sh|wget\s+.*\|\s*sh)\b""")
+                .containsMatchIn(headSample)
+        ) {
+            high.add("Script invokes privilege escalation or remote pipe-to-shell execution.")
+        }
+        inspectUrlsInText(headSample, threatFilter, high, medium, seenUrls)
+    } else if (baseFormat != "PDF" && ext in setOf("html", "htm", "xhtml", "svg", "xml")) {
+        if (
+            ext == "svg" &&
+                Regex("""<script\b|javascript:|onload\s*=""", RegexOption.IGNORE_CASE)
                     .containsMatchIn(headSample)
-            ) {
-                high.add("Script invokes privilege escalation or remote pipe-to-shell execution.")
-            }
-            inspectUrlsInText(headSample, threatFilter, high, medium)
+        ) {
+            high.add("SVG vector image embeds active JavaScript execution.")
         }
-        else -> {
-            if (ext in setOf("html", "htm", "xhtml", "svg", "xml")) {
-                if (ext == "svg" && Regex("""<script\b|javascript:|onload\s*=""", RegexOption.IGNORE_CASE)
-                        .containsMatchIn(headSample)
-                ) {
-                    high.add("SVG vector image embeds active JavaScript execution.")
-                }
-                if (ext in setOf("html", "htm", "xhtml") &&
-                    Regex("""<input[^>]+type\s*=\s*["']?password""", RegexOption.IGNORE_CASE)
-                        .containsMatchIn(headSample)
-                ) {
-                    medium.add("Local HTML file renders a password input form (common email/chat credential phishing lure).")
-                }
-                inspectUrlsInText(headSample, threatFilter, high, medium)
-            }
+        if (
+            ext in setOf("html", "htm", "xhtml") &&
+                Regex("""<input[^>]+type\s*=\s*["']?password""", RegexOption.IGNORE_CASE)
+                    .containsMatchIn(headSample)
+        ) {
+            medium.add(
+                "Local HTML file renders a password input form (common credential phishing attachment)."
+            )
         }
+        inspectUrlsInText(headSample, threatFilter, high, medium, seenUrls)
     }
 
     val allFindings = (high + medium).distinct()
@@ -259,6 +377,36 @@ fun scanFile(file: File, displayName: String = file.name, threatFilter: Filter? 
     return FileScanReport(safeName, size, sha256, format, level, allFindings)
 }
 
+private fun isZipSlipName(name: String): Boolean =
+    name.startsWith("/") ||
+        name.startsWith("\\") ||
+        name.contains("../") ||
+        name.contains("..\\")
+
+private fun hasEncryptedZipEntryFlag(file: File): Boolean =
+    runCatching {
+            RandomAccessFile(file, "r").use { raf ->
+                val len = minOf(raf.length(), 262144L).toInt()
+                val buf = ByteArray(len)
+                raf.readFully(buf)
+                var i = 0
+                while (i + 30 <= len) {
+                    if (
+                        buf[i] == 0x50.toByte() &&
+                            buf[i + 1] == 0x4B.toByte() &&
+                            buf[i + 2] == 0x03.toByte() &&
+                            buf[i + 3] == 0x04.toByte()
+                    ) {
+                        val flags = (buf[i + 6].toInt() and 0xFF) or ((buf[i + 7].toInt() and 0xFF) shl 8)
+                        if ((flags and 0x1) != 0) return@use true
+                    }
+                    i++
+                }
+                false
+            }
+        }
+        .getOrDefault(false)
+
 private fun inspectZipOrApk(
     file: File,
     ext: String,
@@ -266,29 +414,38 @@ private fun inspectZipOrApk(
     threatFilter: Filter?,
     high: MutableList<String>,
     medium: MutableList<String>,
+    seenUrls: MutableSet<String>,
 ) {
     val officeExtensions = setOf("docx", "xlsx", "pptx", "odt", "ods", "odp", "epub")
-    var entryCount = 0
-    var totalUncompressed = 0L
+    val centralNames = LinkedHashSet<String>()
+    val localNames = HashSet<String>()
     var hasManifest = false
     var hasDex = false
-    var sampledBytes = 0
-    val scratch = ByteArray(8192)
+    var totalUncompressed = 0L
+    var centralOpened = false
 
+    if (hasEncryptedZipEntryFlag(file)) {
+        medium.add("Archive contains password-encrypted ZIP entries that hide payloads from static scan.")
+    }
+
+    // 1. Authoritative Central Directory scan via ZipFile (what Android PackageInstaller uses)
     runCatching {
-        ZipInputStream(file.inputStream().buffered()).use { zis ->
-            while (entryCount < 4000) {
-                val entry = zis.nextEntry ?: break
-                entryCount++
+        ZipFile(file).use { zf ->
+            centralOpened = true
+            val entries = zf.entries()
+            var count = 0
+            while (entries.hasMoreElements()) {
+                val entry = entries.nextElement()
+                count++
+                if (count > 10000) {
+                    high.add("Archive exceeds 10,000 entries safety threshold (archive flood / evasion).")
+                    return@use
+                }
                 val name = entry.name
-                if (
-                    name.startsWith("/") ||
-                        name.startsWith("\\") ||
-                        name.contains("../") ||
-                        name.contains("..\\")
-                ) {
+                centralNames.add(name)
+                if (isZipSlipName(name)) {
                     high.add("Archive contains path-traversal entry '$name' (Zip-Slip exploit).")
-                    break
+                    return@use
                 }
                 val lower = name.lowercase()
                 if (lower == "androidmanifest.xml") hasManifest = true
@@ -296,60 +453,120 @@ private fun inspectZipOrApk(
 
                 if (ext !in setOf("apk", "aab", "xapk", "apks") && ext !in officeExtensions) {
                     val innerExt = lower.substringAfterLast('.', "")
-                    if (innerExt in setOf("apk", "dex", "exe", "bat", "cmd", "scr", "ps1", "vbs", "elf")) {
+                    if (
+                        innerExt in
+                            setOf("apk", "dex", "exe", "bat", "cmd", "scr", "ps1", "vbs", "elf", "sh")
+                    ) {
                         medium.add("Archive bundles executable file '$name'.")
                     }
                 }
 
-                // Stream-measure uncompressed bytes safely to detect Zip-Bombs and sample DEX/text
-                val sampleCap =
-                    if (sampledBytes < 1_500_000 &&
-                        (lower.endsWith(".dex") || lower.endsWith(".xml") || lower.endsWith(".js") || lower.endsWith(".sh"))
-                    ) 262_144 else 0
-                val sampleOut = if (sampleCap > 0) java.io.ByteArrayOutputStream() else null
-
-                var entryBytes = 0L
-                while (true) {
-                    val r = zis.read(scratch)
-                    if (r < 0) break
-                    entryBytes += r
-                    totalUncompressed += r
-                    if (sampleOut != null && sampleOut.size() < sampleCap) {
-                        val take = minOf(r, sampleCap - sampleOut.size())
-                        sampleOut.write(scratch, 0, take)
-                        sampledBytes += take
-                    }
-                    if (totalUncompressed > 600_000_000L) {
-                        high.add("Archive expands beyond 600 MB safety threshold (potential Zip-Bomb).")
-                        return@use
-                    }
-                    if (
-                        compressedFileSize > 0 &&
-                            totalUncompressed > 25_000_000L &&
-                            totalUncompressed / compressedFileSize > 120L
-                    ) {
-                        high.add("Extreme archive compression ratio (>120x) indicates a Zip-Bomb.")
-                        return@use
+                // Stream-measure & full-scan DEX / script / XML entries up to 16 MB each
+                val inspectTokens =
+                    lower.endsWith(".dex") ||
+                        lower.endsWith(".xml") ||
+                        lower.endsWith(".js") ||
+                        lower.endsWith(".sh")
+                var foundDexLoader = false
+                var foundSu = false
+                zf.getInputStream(entry).buffered().use { eis ->
+                    if (inspectTokens) {
+                        val readBytes =
+                            streamScanBinaryTokens(
+                                eis,
+                                16_000_000L,
+                                threatFilter,
+                                high,
+                                medium,
+                                seenUrls,
+                            ) { window ->
+                                if (lower.endsWith(".dex")) {
+                                    if (
+                                        !foundDexLoader &&
+                                            (window.contains("InMemoryDexClassLoader") ||
+                                                window.contains("DexClassLoader"))
+                                    ) {
+                                        foundDexLoader = true
+                                        medium.add(
+                                            "APK bytecode uses dynamic DEX code loading (DexClassLoader)."
+                                        )
+                                    }
+                                    if (
+                                        !foundSu &&
+                                            (window.contains("/system/xbin/su") ||
+                                                window.contains("su -c"))
+                                    ) {
+                                        foundSu = true
+                                        medium.add(
+                                            "APK bytecode references root shell ('su') execution."
+                                        )
+                                    }
+                                }
+                            }
+                        totalUncompressed += readBytes
+                    } else {
+                        val scratch = ByteArray(8192)
+                        while (true) {
+                            val r = eis.read(scratch)
+                            if (r < 0) break
+                            totalUncompressed += r
+                            if (totalUncompressed > 600_000_000L) break
+                        }
                     }
                 }
 
-                if (sampleOut != null && sampleOut.size() > 0) {
-                    val printable = extractPrintableSample(sampleOut.toByteArray())
-                    if (lower.endsWith(".dex")) {
-                        if (printable.contains("InMemoryDexClassLoader") || printable.contains("DexClassLoader")) {
-                            medium.add("APK bytecode uses dynamic DEX code loading (DexClassLoader).")
-                        }
-                        if (printable.contains("/system/xbin/su") || printable.contains("su -c")) {
-                            medium.add("APK bytecode references root shell ('su') execution.")
-                        }
-                    }
-                    inspectUrlsInText(printable, threatFilter, high, medium)
+                if (totalUncompressed > 600_000_000L) {
+                    high.add("Archive expands beyond 600 MB safety threshold (potential Zip-Bomb).")
+                    return@use
                 }
-                zis.closeEntry()
+                if (
+                    compressedFileSize > 0 &&
+                        totalUncompressed > 25_000_000L &&
+                        totalUncompressed / compressedFileSize > 120L
+                ) {
+                    high.add("Extreme archive compression ratio (>120x) indicates a Zip-Bomb.")
+                    return@use
+                }
             }
         }
-    }.onFailure {
-        medium.add("Malformed or encrypted ZIP/APK container could not be fully unpacked.")
+    }
+
+    // 2. Sequential Local File Header cross-check via ZipInputStream to catch header differentials
+    val localResult =
+        runCatching {
+            ZipInputStream(file.inputStream().buffered()).use { zis ->
+                var count = 0
+                while (count < 10005) {
+                    val entry = zis.nextEntry ?: break
+                    count++
+                    val name = entry.name
+                    localNames.add(name)
+                    if (isZipSlipName(name)) {
+                        high.add("Archive contains path-traversal entry '$name' (Zip-Slip exploit).")
+                        break
+                    }
+                    val lower = name.lowercase()
+                    if (lower == "androidmanifest.xml") hasManifest = true
+                    if (lower.endsWith(".dex")) hasDex = true
+                    zis.closeEntry()
+                }
+            }
+        }
+
+    if (centralOpened) {
+        val hiddenFromStream =
+            (centralNames - localNames).filter { n ->
+                val l = n.lowercase()
+                l == "androidmanifest.xml" ||
+                    l.substringAfterLast('.', "") in executableExtensions
+            }
+        if (hiddenFromStream.isNotEmpty()) {
+            high.add(
+                "ZIP header differential: Central Directory contains executable entry '${hiddenFromStream.first()}' hidden from sequential stream headers."
+            )
+        }
+    } else if (localResult.isFailure) {
+        medium.add("Malformed or encrypted ZIP/APK container could not be unpacked.")
     }
 
     if (hasManifest && hasDex) {
@@ -455,7 +672,6 @@ private fun evaluatePackage(
             it.permission == "android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"
         } == true
 
-    // Certificate checks
     val debugSigned =
         runCatching {
                 val signers = info.signingInfo?.apkContentsSigners.orEmpty()

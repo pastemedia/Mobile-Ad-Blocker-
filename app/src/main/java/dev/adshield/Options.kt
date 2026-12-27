@@ -22,6 +22,7 @@ val stopAt = intPreferencesKey("to")
 val checkApk = booleanPreferencesKey("checkApk")
 val updateMessage = stringPreferencesKey("updateStatus")
 val updatePath = stringPreferencesKey("verified")
+val updateSha256 = stringPreferencesKey("verifiedSha256")
 val modes = listOf("Light", "Balanced", "Aggressive")
 val dnsModes = listOf("System", "DoH", "DoT")
 
@@ -84,6 +85,37 @@ fun restore(json: String, p: MutablePreferences) {
     p[resolver] = o.getString(resolver.name).also { require(it in dnsModes) }
     for (key in listOf(startAt, stopAt)) p[key] =
         (o.get(key.name) as Int).also { require(it in 0..1439) }
+}
+
+fun summarizeBackupChanges(json: String, current: Preferences): List<String> {
+    val preview = mutablePreferencesOf()
+    restore(json, preview)
+    return buildList {
+        add("Profile: ${preview[profile]} • Resolver: ${preview[resolver]}")
+        if (preview[phishingGuard] == false) {
+            add("WARNING: Turns OFF heuristic anti-phishing protection in Browse.")
+        }
+        if (current[threats] == true && preview[threats] == false) {
+            add("WARNING: Turns OFF HaGeZi Threat Intelligence DNS feed.")
+        }
+        val newAllowed = preview[allowed].orEmpty() - current[allowed].orEmpty()
+        if (newAllowed.isNotEmpty()) {
+            val sample = newAllowed.sorted().take(4).joinToString(", ")
+            add(
+                "Adds ${newAllowed.size} allowed domain(s): $sample" +
+                    if (newAllowed.size > 4) "…" else ""
+            )
+        }
+        val newExclusions = preview[exclusions].orEmpty() - current[exclusions].orEmpty()
+        if (newExclusions.isNotEmpty()) {
+            add("Excludes ${newExclusions.size} additional app(s) from DNS filtering.")
+        }
+        val prevFirewall = (current[noWifi].orEmpty() + current[noData].orEmpty()).size
+        val nextFirewall = (preview[noWifi].orEmpty() + preview[noData].orEmpty()).size
+        if (prevFirewall != nextFirewall) {
+            add("App firewall restrictions change from $prevFirewall to $nextFirewall app(s).")
+        }
+    }
 }
 
 val lists = mapOf("light" to "light", "normal" to "multi", "pro" to "pro", "threat" to "tif.mini")

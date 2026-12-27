@@ -179,17 +179,19 @@ fun FirewallScreen(p: Preferences, startVpn: () -> Unit) {
                     c.save { it[blockRiskyPorts] = on }
                 }
                 Hint("Drops Telnet (23), RPC/NetBIOS (135–139), SMB (445), and wireless ADB (5555).")
-                SwitchLine("Strict DNS (block port 53/853 bypass)", p[strictDns] == true) { on ->
+                SwitchLine("Strict DNS (block port 53/853 & DoH IPs)", p[strictDns] == true) { on ->
                     c.save { it[strictDns] = on }
                 }
-                Hint("Drops external DNS and DNS-over-TLS packets that bypass AdShield’s virtual DNS.")
+                Hint(
+                    "Drops external port 53, DoT port 853, and known public DoH/DoQ resolver IPs on port 443 so apps fall back to AdShield’s DNS."
+                )
             }
         }
 
         item {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Hint(
-                    "Blocked DNS queries since v2 • Unattributed ${counts["Unattributed"] ?: 0}. Firewall rules stay active even when DNS filtering is paused or scheduled off."
+                    "Blocked DNS queries since v2 • Unattributed ${counts["Unattributed"] ?: 0}. Note: Untrusted apps can delegate transfers to Android’s Download Manager unless restricted under System apps."
                 )
                 OutlinedTextField(
                     search,

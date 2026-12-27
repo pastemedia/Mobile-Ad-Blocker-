@@ -4,15 +4,23 @@ import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
 import android.os.Environment
+import android.os.ParcelFileDescriptor
+import android.os.Process
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.system.Os
+import android.system.OsConstants
 import android.webkit.CookieManager
 import android.webkit.WebStorage
 import android.webkit.WebView
 import java.io.File
-import java.net.HttpURLConnection
+import java.io.InputStream
+import java.net.InetAddress
+import java.net.Proxy
+import java.net.URI
 import java.net.URL
+import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
@@ -77,6 +85,50 @@ fun formatBytes(bytes: Long): String =
         bytes < 1024L * 1024L * 1024L -> "%.1f MB".format(Locale.US, bytes / (1024.0 * 1024.0))
         else -> "%.2f GB".format(Locale.US, bytes / (1024.0 * 1024.0 * 1024.0))
     }
+
+/**
+ * Prevents confused-deputy exfiltration of AdShield's own /data/data/dev.adshield files
+ * via file:// URIs or symlinked ContentProvider ParcelFileDescriptors, and rejects non-regular FIFOs.
+ */
+fun openExternalContentStream(context: Context, uri: Uri): InputStream {
+    require(uri.scheme == "content") { "Only content:// URIs are permitted" }
+    val pfd =
+        checkNotNull(context.contentResolver.openFileDescriptor(uri, "r")) {
+            "Unable to open file descriptor"
+        }
+    var ok = false
+    try {
+        val st = Os.fstat(pfd.fileDescriptor)
+        require(st.st_uid != Process.myUid()) {
+            "Refusing internal application file descriptor"
+        }
+        require(OsConstants.S_ISREG(st.st_mode)) {
+            "Only regular files can be imported"
+        }
+        ok = true
+        return ParcelFileDescriptor.AutoCloseInputStream(pfd)
+    } finally {
+        if (!ok) runCatching { pfd.close() }
+    }
+}
+
+private fun verifyPublicResolvedAddresses(host: String) {
+    require(!isPrivateOrLocalHost(host)) { "Private or local host blocked" }
+    val addresses = InetAddress.getAllByName(host)
+    require(addresses.isNotEmpty()) { "Unresolvable host" }
+    for (addr in addresses) {
+        require(
+            !addr.isLoopbackAddress &&
+                !addr.isLinkLocalAddress &&
+                !addr.isSiteLocalAddress &&
+                !addr.isAnyLocalAddress &&
+                !addr.isMulticastAddress &&
+                !isPrivateOrLocalHost(addr.hostAddress.orEmpty())
+        ) {
+            "Resolved to private or local address"
+        }
+    }
+}
 
 object SandboxStore {
     private val lock = Any()
@@ -162,6 +214,11 @@ object SandboxStore {
         _entries.value = sorted
     }
 
+    private fun activeUnfinishedCountLocked(): Int =
+        _entries.value.count {
+            it.state != SandboxState.Released && it.state != SandboxState.Failed
+        }
+
     private fun upsert(context: Context, entry: SandboxEntry) {
         synchronized(lock) {
             ensureLoaded(context)
@@ -202,6 +259,23 @@ object SandboxStore {
             val mime = mimeType?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
             val now = System.currentTimeMillis()
 
+            val overLimit = synchronized(lock) { activeUnfinishedCountLocked() >= 25 }
+            if (overLimit) {
+                return@withContext SandboxEntry(
+                    id = id,
+                    originalName = fallbackName,
+                    source = url.take(120),
+                    mimeType = mime,
+                    sizeBytes = 0L,
+                    createdAt = now,
+                    state = SandboxState.Failed,
+                    level = RiskLevel.Medium,
+                    sha256 = "",
+                    detectedFormat = "NONE",
+                    findings = listOf("Sandbox queue full (25 items). Release or delete existing items first."),
+                )
+            }
+
             if (!safeWebUrl(url)) {
                 val rejected =
                     SandboxEntry(
@@ -215,7 +289,8 @@ object SandboxStore {
                         level = RiskLevel.High,
                         sha256 = "",
                         detectedFormat = "NONE",
-                        findings = listOf("Only encrypted HTTPS downloads are permitted into the sandbox."),
+                        findings =
+                            listOf("Blocked non-HTTPS or local/private network download URL."),
                     )
                 upsert(appCtx, rejected)
                 return@withContext rejected
@@ -238,51 +313,86 @@ object SandboxStore {
             upsert(appCtx, initial)
 
             val threatFilter = loadThreatFilter(appCtx)
-            val urlCheck = assessPhishing(url, threatFilter)
+            val hopChecks = mutableListOf<PhishingAssessment>()
             val qFile = quarantineFile(appCtx, id)
 
             try {
-                val conn = URL(url).openConnection() as HttpsURLConnection
-                try {
-                    conn.connectTimeout = 12000
-                    conn.readTimeout = 25000
-                    conn.instanceFollowRedirects = true
-                    conn.setRequestProperty("User-Agent", "AdShield-Sandbox")
-                    val code = conn.responseCode
-                    require(code in 200..299) { "HTTP $code" }
-                    val finalHost = conn.url.host.orEmpty()
-                    if (
-                        !conn.url.protocol.equals("https", ignoreCase = true) ||
-                            (threatFilter != null &&
-                                !threatFilter.allowedHost(finalHost) &&
-                                threatFilter.blocked(finalHost))
-                    ) {
+                var currentUrl = url
+                var downloaded = false
+                for (hop in 0..5) {
+                    if (!safeWebUrl(currentUrl)) {
                         qFile.delete()
-                        val blockedRedirect =
+                        val blocked =
                             initial.copy(
                                 state = SandboxState.Blocked,
                                 level = RiskLevel.High,
                                 findings =
                                     listOf(
-                                        "Download redirected to an insecure or Threat-Intelligence blocked host ($finalHost)."
+                                        "Redirected to an insecure or private/local network address."
                                     ),
                             )
-                        upsert(appCtx, blockedRedirect)
-                        return@withContext blockedRedirect
+                        upsert(appCtx, blocked)
+                        return@withContext blocked
                     }
-                    conn.inputStream.use { input ->
-                        qFile.outputStream().use { out ->
-                            input.copyBounded(out, 150_000_000)
-                        }
+                    val verdict = assessPhishing(currentUrl, threatFilter)
+                    hopChecks.add(verdict)
+                    if (verdict.level == RiskLevel.High) {
+                        qFile.delete()
+                        val blocked =
+                            initial.copy(
+                                state = SandboxState.Blocked,
+                                level = RiskLevel.High,
+                                findings =
+                                    listOf("Download blocked before connecting to '${verdict.host}':") +
+                                        verdict.reasons,
+                            )
+                        upsert(appCtx, blocked)
+                        return@withContext blocked
                     }
-                } finally {
-                    conn.disconnect()
-                }
+                    val hopHost = checkNotNull(URI(currentUrl).host)
+                    verifyPublicResolvedAddresses(hopHost)
 
-                upsert(appCtx, initial.copy(sizeBytes = qFile.length(), state = SandboxState.Scanning))
+                    val conn =
+                        URL(currentUrl).openConnection(Proxy.NO_PROXY) as HttpsURLConnection
+                    try {
+                        conn.connectTimeout = 12000
+                        conn.readTimeout = 25000
+                        conn.instanceFollowRedirects = false
+                        conn.setRequestProperty("User-Agent", "AdShield-Sandbox")
+                        val code = conn.responseCode
+                        if (code in setOf(301, 302, 303, 307, 308)) {
+                            require(hop < 5) { "Too many redirects" }
+                            val location =
+                                checkNotNull(conn.getHeaderField("Location")) {
+                                    "Missing redirect Location"
+                                }
+                            currentUrl = URI(currentUrl).resolve(location).toString()
+                            continue
+                        }
+                        require(code in 200..299) { "HTTP $code" }
+                        conn.inputStream.use { input ->
+                            qFile.outputStream().use { out ->
+                                input.copyBounded(out, 150_000_000)
+                            }
+                        }
+                        downloaded = true
+                        break
+                    } finally {
+                        conn.disconnect()
+                    }
+                }
+                check(downloaded) { "Download did not complete" }
+
+                upsert(
+                    appCtx,
+                    initial.copy(sizeBytes = qFile.length(), state = SandboxState.Scanning),
+                )
                 val report = scanFile(qFile, fallbackName, threatFilter)
-                val mergedFindings = (urlCheck.reasons + report.findings).distinct()
-                val finalLevel = maxOf(urlCheck.level, report.level)
+                val urlReasons = hopChecks.flatMap { it.reasons }
+                val worstUrlLevel =
+                    hopChecks.maxOfOrNull { it.level } ?: RiskLevel.Clean
+                val mergedFindings = (urlReasons + report.findings).distinct()
+                val finalLevel = maxOf(worstUrlLevel, report.level)
                 val finalState =
                     when (finalLevel) {
                         RiskLevel.High -> SandboxState.Blocked
@@ -305,7 +415,10 @@ object SandboxStore {
                 val failed =
                     initial.copy(
                         state = SandboxState.Failed,
-                        findings = listOf("Download failed or exceeded 150 MB sandbox limit."),
+                        findings =
+                            listOf(
+                                "Download rejected or failed (private IP, redirect limit, network error, or >150 MB)."
+                            ),
                     )
                 upsert(appCtx, failed)
                 failed
@@ -317,6 +430,44 @@ object SandboxStore {
             val appCtx = context.applicationContext
             ensureLoaded(appCtx)
             val id = UUID.randomUUID().toString()
+            val now = System.currentTimeMillis()
+
+            if (uri.scheme != "content") {
+                val rejected =
+                    SandboxEntry(
+                        id = id,
+                        originalName = "rejected_uri",
+                        source = "External intent",
+                        mimeType = "application/octet-stream",
+                        sizeBytes = 0L,
+                        createdAt = now,
+                        state = SandboxState.Failed,
+                        level = RiskLevel.High,
+                        sha256 = "",
+                        detectedFormat = "NONE",
+                        findings = listOf("Blocked unsafe non-content:// URI."),
+                    )
+                upsert(appCtx, rejected)
+                return@withContext rejected
+            }
+
+            val overLimit = synchronized(lock) { activeUnfinishedCountLocked() >= 25 }
+            if (overLimit) {
+                return@withContext SandboxEntry(
+                    id = id,
+                    originalName = "queue_full",
+                    source = "Imported file",
+                    mimeType = "application/octet-stream",
+                    sizeBytes = 0L,
+                    createdAt = now,
+                    state = SandboxState.Failed,
+                    level = RiskLevel.Medium,
+                    sha256 = "",
+                    detectedFormat = "NONE",
+                    findings = listOf("Sandbox queue full (25 items). Release or delete existing items first."),
+                )
+            }
+
             val cr = appCtx.contentResolver
             var displayName = "imported.bin"
             runCatching {
@@ -330,7 +481,6 @@ object SandboxStore {
                 }
             }
             val mime = cr.getType(uri) ?: "application/octet-stream"
-            val now = System.currentTimeMillis()
             val qFile = quarantineFile(appCtx, id)
 
             val staging =
@@ -350,7 +500,7 @@ object SandboxStore {
             upsert(appCtx, staging)
 
             try {
-                checkNotNull(cr.openInputStream(uri)).use { input ->
+                openExternalContentStream(appCtx, uri).use { input ->
                     qFile.outputStream().use { out -> input.copyBounded(out, 150_000_000) }
                 }
                 val threatFilter = loadThreatFilter(appCtx)
@@ -377,7 +527,10 @@ object SandboxStore {
                 val failed =
                     staging.copy(
                         state = SandboxState.Failed,
-                        findings = listOf("Could not read file or file exceeded 150 MB sandbox cap."),
+                        findings =
+                            listOf(
+                                "Blocked unsafe file descriptor or file exceeded 150 MB sandbox cap."
+                            ),
                     )
                 upsert(appCtx, failed)
                 failed
@@ -531,7 +684,11 @@ object SandboxStore {
                 }
             val activeIds = keep.map { "${it.id}.quarantine" }.toSet()
             dir(appCtx).listFiles()?.forEach { f ->
-                if (f.name.endsWith(".quarantine") && f.name !in activeIds) {
+                if (
+                    f.name.endsWith(".quarantine") &&
+                        f.name !in activeIds &&
+                        !Files.isSymbolicLink(f.toPath())
+                ) {
                     freed += f.length()
                     f.delete()
                 }
@@ -586,17 +743,41 @@ fun classifySafeJunk(
     return null
 }
 
-private fun folderBytes(dir: File?): Long {
-    if (dir == null || !dir.exists()) return 0L
+private const val ACTIVE_TEMP_GRACE_MS = 10 * 60_000L
+
+private fun isProtectedActiveCacheFile(f: File, nowMs: Long): Boolean {
+    val name = f.name
+    if (name == "verified.apk" || name == "index.tmp") return true
+    if (
+        (name.startsWith("scan-") || name.startsWith("update-") || name.endsWith(".tmp") || name.endsWith(".temp")) &&
+            nowMs - f.lastModified() < ACTIVE_TEMP_GRACE_MS
+    ) {
+        return true
+    }
+    return false
+}
+
+private fun folderBytes(dir: File?, nowMs: Long = System.currentTimeMillis(), skipActive: Boolean = false): Long {
+    if (dir == null || !dir.exists() || Files.isSymbolicLink(dir.toPath())) return 0L
     var sum = 0L
-    dir.walkTopDown().maxDepth(6).forEach { f -> if (f.isFile) sum += f.length() }
+    dir.listFiles()?.forEach { child ->
+        if (Files.isSymbolicLink(child.toPath())) return@forEach
+        if (child.isDirectory) {
+            sum += folderBytes(child, nowMs, skipActive)
+        } else if (!skipActive || !isProtectedActiveCacheFile(child, nowMs)) {
+            sum += child.length()
+        }
+    }
     return sum
 }
 
 suspend fun inspectAppCaches(context: Context): List<CacheCategory> =
     withContext(Dispatchers.IO) {
         val appCtx = context.applicationContext
-        val cacheBytes = folderBytes(appCtx.cacheDir) + folderBytes(appCtx.externalCacheDir)
+        val now = System.currentTimeMillis()
+        val cacheBytes =
+            folderBytes(appCtx.cacheDir, now, skipActive = true) +
+                folderBytes(appCtx.externalCacheDir, now, skipActive = true)
 
         val webviewRoot = File(appCtx.applicationInfo.dataDir, "app_webview")
         val webHttpCacheDirs =
@@ -606,18 +787,23 @@ suspend fun inspectAppCaches(context: Context): List<CacheCategory> =
                 File(webviewRoot, "Default/GPUCache"),
                 File(webviewRoot, "Cache"),
             )
-        val webCacheBytes = webHttpCacheDirs.sumOf { folderBytes(it) }
+        val webCacheBytes = webHttpCacheDirs.sumOf { folderBytes(it, now) }
 
         val webCookieStorageBytes =
-            folderBytes(File(webviewRoot, "Default/Local Storage")) +
-                folderBytes(File(webviewRoot, "Default/IndexedDB")) +
+            folderBytes(File(webviewRoot, "Default/Local Storage"), now) +
+                folderBytes(File(webviewRoot, "Default/IndexedDB"), now) +
                 (File(webviewRoot, "Default/Cookies").takeIf { it.exists() }?.length() ?: 0L)
 
         val staleTmpBytes =
             appCtx.filesDir
                 .listFiles()
                 .orEmpty()
-                .filter { it.isFile && (it.name.endsWith(".tmp") || it.name.endsWith(".temp")) }
+                .filter {
+                    it.isFile &&
+                        !Files.isSymbolicLink(it.toPath()) &&
+                        (it.name.endsWith(".tmp") || it.name.endsWith(".temp")) &&
+                        !isProtectedActiveCacheFile(it, now)
+                }
                 .sumOf { it.length() }
 
         SandboxStore.ensureLoaded(appCtx)
@@ -630,14 +816,19 @@ suspend fun inspectAppCaches(context: Context): List<CacheCategory> =
             File(appCtx.filesDir, "sandbox")
                 .listFiles()
                 .orEmpty()
-                .filter { it.isFile && it.name.endsWith(".quarantine") && it.name !in activeQuarantine }
+                .filter {
+                    it.isFile &&
+                        !Files.isSymbolicLink(it.toPath()) &&
+                        it.name.endsWith(".quarantine") &&
+                        it.name !in activeQuarantine
+                }
                 .sumOf { it.length() }
 
         listOf(
             CacheCategory(
                 key = "app_cache",
-                title = "App temporary & update cache",
-                description = "Staged APK downloads and temporary WorkManager/network files. Keeps all rules and blocklists intact.",
+                title = "App temporary & network cache",
+                description = "Inactive temporary files in app cache. Preserves active scans, verified updates, rules, and blocklists.",
                 bytes = cacheBytes,
                 defaultSelected = true,
             ),
@@ -651,7 +842,7 @@ suspend fun inspectAppCaches(context: Context): List<CacheCategory> =
             CacheCategory(
                 key = "temp_orphans",
                 title = "Orphaned staging & expired log entries",
-                description = "Leftover blocklist .tmp files, released sandbox leftovers, and >24h history pruning.",
+                description = "Stale (>10m) blocklist .tmp files, released sandbox leftovers, and >24h history pruning.",
                 bytes = staleTmpBytes + orphanSandboxBytes,
                 defaultSelected = true,
             ),
@@ -665,14 +856,15 @@ suspend fun inspectAppCaches(context: Context): List<CacheCategory> =
         )
     }
 
-private fun deleteDirectoryContents(dir: File?): Long {
-    if (dir == null || !dir.exists()) return 0L
+private fun deleteDirectoryContents(dir: File?, nowMs: Long, skipActive: Boolean = false): Long {
+    if (dir == null || !dir.exists() || Files.isSymbolicLink(dir.toPath())) return 0L
     var freed = 0L
     dir.listFiles()?.forEach { child ->
+        if (Files.isSymbolicLink(child.toPath())) return@forEach
         if (child.isDirectory) {
-            freed += deleteDirectoryContents(child)
+            freed += deleteDirectoryContents(child, nowMs, skipActive)
             child.delete()
-        } else {
+        } else if (!skipActive || !isProtectedActiveCacheFile(child, nowMs)) {
             val len = child.length()
             if (child.delete()) freed += len
         }
@@ -695,21 +887,27 @@ suspend fun cleanAppCaches(context: Context, selectedKeys: Set<String>): Long {
         }
     }
     withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
         if ("app_cache" in selectedKeys) {
-            freed += deleteDirectoryContents(appCtx.cacheDir)
-            freed += deleteDirectoryContents(appCtx.externalCacheDir)
+            freed += deleteDirectoryContents(appCtx.cacheDir, now, skipActive = true)
+            freed += deleteDirectoryContents(appCtx.externalCacheDir, now, skipActive = true)
         }
         if ("web_cache" in selectedKeys) {
             val webviewRoot = File(appCtx.applicationInfo.dataDir, "app_webview")
             for (sub in listOf("Default/Cache", "Default/Code Cache", "Default/GPUCache", "Cache")) {
-                freed += deleteDirectoryContents(File(webviewRoot, sub))
+                freed += deleteDirectoryContents(File(webviewRoot, sub), now)
             }
         }
         if ("temp_orphans" in selectedKeys) {
             appCtx.filesDir
                 .listFiles()
                 .orEmpty()
-                .filter { it.isFile && (it.name.endsWith(".tmp") || it.name.endsWith(".temp")) }
+                .filter {
+                    it.isFile &&
+                        !Files.isSymbolicLink(it.toPath()) &&
+                        (it.name.endsWith(".tmp") || it.name.endsWith(".temp")) &&
+                        !isProtectedActiveCacheFile(it, now)
+                }
                 .forEach { f ->
                     val len = f.length()
                     if (f.delete()) freed += len

@@ -69,7 +69,11 @@ class PolicyTest {
         assertFalse(denyPacket(10050, emptySet(), mkFlow("198.51.100.5", 443), riskyPortBlock = true))
         assertTrue(denyPacket(10050, emptySet(), mkFlow("8.8.8.8", 53, 17), strictDnsBlock = true))
         assertTrue(denyPacket(10050, emptySet(), mkFlow("1.1.1.1", 853, 6), strictDnsBlock = true))
+        assertTrue(denyPacket(10050, emptySet(), mkFlow("8.8.8.8", 443, 6), strictDnsBlock = true))
+        assertTrue(denyPacket(10050, emptySet(), mkFlow("9.9.9.9", 443, 17), strictDnsBlock = true))
+        assertFalse(denyPacket(10050, emptySet(), mkFlow("198.51.100.5", 443, 6), strictDnsBlock = true))
         assertFalse(denyPacket(10050, emptySet(), mkFlow("10.111.222.2", 53, 17), strictDnsBlock = true))
+        assertTrue(mkFlow("10.111.222.1", 8080, 6).tunSelf)
     }
 
     @Test

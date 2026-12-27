@@ -81,11 +81,96 @@ fun destination(text: String): String? {
     return url.takeIf { safeWebUrl(it) }
 }
 
+internal fun parseIpv4Literal(host: String): Long? {
+    val clean = host.trim().lowercase()
+    if (clean.isEmpty() || clean.any { it !in "0123456789abcdefx." }) return null
+    val parts = clean.split('.')
+    if (parts.size > 4 || parts.any { it.isEmpty() }) return null
+    val nums =
+        parts.map { part ->
+            try {
+                when {
+                    part.startsWith("0x") -> part.substring(2).toLong(16)
+                    part.length > 1 && part.startsWith("0") && part.all { it in '0'..'7' } ->
+                        part.toLong(8)
+                    part.all { it.isDigit() } -> part.toLong(10)
+                    else -> return null
+                }
+            } catch (_: NumberFormatException) {
+                return null
+            }
+        }
+    return when (nums.size) {
+        1 -> nums[0].takeIf { it in 0..0xFFFF_FFFFL }
+        2 ->
+            if (nums[0] in 0..255 && nums[1] in 0..0xFF_FFFFL) (nums[0] shl 24) or nums[1]
+            else null
+        3 ->
+            if (nums[0] in 0..255 && nums[1] in 0..255 && nums[2] in 0..0xFFFFL)
+                (nums[0] shl 24) or (nums[1] shl 16) or nums[2]
+            else null
+        4 ->
+            if (nums.all { it in 0..255 })
+                (nums[0] shl 24) or (nums[1] shl 16) or (nums[2] shl 8) or nums[3]
+            else null
+        else -> null
+    }
+}
+
+fun isPrivateOrLocalHost(rawHost: String): Boolean {
+    val h = rawHost.trim().lowercase().removePrefix("[").removeSuffix("]").trimEnd('.')
+    if (h.isEmpty()) return true
+    if (
+        h == "localhost" ||
+            h.endsWith(".localhost") ||
+            h.endsWith(".local") ||
+            h.endsWith(".internal") ||
+            h.endsWith(".home.arpa")
+    )
+        return true
+    parseIpv4Literal(h)?.let { ip ->
+        val b0 = ((ip ushr 24) and 0xFF).toInt()
+        val b1 = ((ip ushr 16) and 0xFF).toInt()
+        if (
+            b0 == 0 ||
+                b0 == 10 ||
+                b0 == 127 ||
+                (b0 == 100 && b1 in 64..127) ||
+                (b0 == 169 && b1 == 254) ||
+                (b0 == 172 && b1 in 16..31) ||
+                (b0 == 192 && b1 == 168) ||
+                b0 >= 224
+        )
+            return true
+        return false
+    }
+    if (':' in h) {
+        if (h == "::1" || h == "::" || h == "0:0:0:0:0:0:0:1" || h == "0:0:0:0:0:0:0:0")
+            return true
+        if (
+            h.startsWith("fe8") ||
+                h.startsWith("fe9") ||
+                h.startsWith("fea") ||
+                h.startsWith("feb") ||
+                h.startsWith("fc") ||
+                h.startsWith("fd") ||
+                h.startsWith("ff")
+        )
+            return true
+        if (h.startsWith("::ffff:")) {
+            val tail = h.substringAfter("::ffff:")
+            if (isPrivateOrLocalHost(tail)) return true
+        }
+    }
+    return false
+}
+
 fun safeWebUrl(url: String): Boolean =
     runCatching {
             val u = URI(url)
             u.scheme.equals("https", true) &&
                 u.host != null &&
+                !isPrivateOrLocalHost(u.host) &&
                 u.rawUserInfo == null &&
                 u.port <= 65535
         }

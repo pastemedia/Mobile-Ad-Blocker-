@@ -398,7 +398,7 @@ private fun MalwareScannerSection(p: Preferences) {
                             }
                             val tmp = File.createTempFile("scan-", ".bin", c.cacheDir)
                             try {
-                                checkNotNull(cr.openInputStream(uri)).use { input ->
+                                openExternalContentStream(c, uri).use { input ->
                                     tmp.outputStream().use { out ->
                                         input.copyBounded(out, 150_000_000)
                                     }

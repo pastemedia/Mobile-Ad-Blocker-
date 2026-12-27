@@ -115,7 +115,8 @@ fun ProtectionControls(p: Preferences) {
 fun Transfers(p: Preferences) {
     val c = LocalContext.current
     val scope = rememberCoroutineScope()
-    var pending by remember { mutableStateOf<Uri?>(null) }
+    var pendingJson by remember { mutableStateOf<String?>(null) }
+    var pendingSummary by remember { mutableStateOf<List<String>>(emptyList()) }
     val releaseWork by
         remember { WorkManager.getInstance(c).getWorkInfosForUniqueWorkFlow("manualRelease") }
             .collectAsState(emptyList())
@@ -129,7 +130,12 @@ fun Transfers(p: Preferences) {
             cachedName != null && File(c.cacheDir, cachedName).exists()
         }
     LaunchedEffect(cachedName, apkExists) {
-        if (cachedName != null && !apkExists) c.save { it.remove(updatePath) }
+        if (cachedName != null && !apkExists) {
+            c.save {
+                it.remove(updatePath)
+                it.remove(updateSha256)
+            }
+        }
     }
     fun task(message: String, body: suspend () -> Unit) {
         scope.launch {
@@ -151,32 +157,66 @@ fun Transfers(p: Preferences) {
                     }
                 }
         }
-    val importDoc = rememberLauncherForActivityResult(OpenDocument()) { pending = it }
-    if (pending != null)
+    val importDoc =
+        rememberLauncherForActivityResult(OpenDocument()) { uri ->
+            if (uri != null) {
+                scope.launch {
+                    val loaded =
+                        withContext(Dispatchers.IO) {
+                            runCatching {
+                                val raw =
+                                    openExternalContentStream(c, uri)
+                                        .bytes(4_000_000)
+                                        .decodeToString()
+                                raw to summarizeBackupChanges(raw, p)
+                            }.getOrNull()
+                        }
+                    if (loaded == null) {
+                        Toast.makeText(
+                                c,
+                                "Invalid or untrusted backup file.",
+                                Toast.LENGTH_LONG,
+                            )
+                            .show()
+                    } else {
+                        pendingJson = loaded.first
+                        pendingSummary = loaded.second
+                    }
+                }
+            }
+        }
+    if (pendingJson != null)
         AlertDialog(
-            onDismissRequest = { pending = null },
+            onDismissRequest = {
+                pendingJson = null
+                pendingSummary = emptyList()
+            },
             title = { Text("Replace current settings?") },
             text = {
                 Text(
-                    "Only restore trusted backups. This replaces domain rules, firewall settings, exclusions and schedule. Counters and logging preferences stay as they are."
+                    "Only restore trusted backups. Summary of changes:\n\n" +
+                        pendingSummary.joinToString("\n") { "• $it" } +
+                        "\n\nCounters and logging preferences stay as they are."
                 )
             },
             confirmButton = {
                 TextButton({
-                    val uri = checkNotNull(pending)
-                    pending = null
-                    task("Settings restored") {
-                        val json =
-                            checkNotNull(c.contentResolver.openInputStream(uri))
-                                .bytes(4000000)
-                                .decodeToString()
-                        c.prefs.edit { restore(json, it) }
-                    }
+                    val json = checkNotNull(pendingJson)
+                    pendingJson = null
+                    pendingSummary = emptyList()
+                    task("Settings restored") { c.prefs.edit { restore(json, it) } }
                 }) {
                     Text("Restore")
                 }
             },
-            dismissButton = { TextButton({ pending = null }) { Text("Cancel") } },
+            dismissButton = {
+                TextButton({
+                    pendingJson = null
+                    pendingSummary = emptyList()
+                }) {
+                    Text("Cancel")
+                }
+            },
         )
     val saveApk =
         rememberLauncherForActivityResult(
@@ -185,9 +225,18 @@ fun Transfers(p: Preferences) {
             if (uri != null)
                 task("Verified APK saved. Open it to install.") {
                     val file = File(c.cacheDir, "verified.apk")
+                    val expectedSha = checkNotNull(p[updateSha256]) { "Missing verified digest" }
                     c.verifyApk(file)
+                    val digest = java.security.MessageDigest.getInstance("SHA-256")
                     checkNotNull(c.contentResolver.openOutputStream(uri, "wt")).use { out ->
-                        file.inputStream().use { it.copyTo(out) }
+                        java.security.DigestInputStream(file.inputStream(), digest).use { stream ->
+                            stream.copyTo(out)
+                        }
+                    }
+                    val exportedSha = digest.digest().joinToString("") { "%02x".format(it) }
+                    if (exportedSha != expectedSha) {
+                        runCatching { android.provider.DocumentsContract.deleteDocument(c.contentResolver, uri) }
+                        error("APK digest changed during export")
                     }
                 }
         }

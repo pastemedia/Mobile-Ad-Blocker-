@@ -118,6 +118,15 @@ class MainActivity : ComponentActivity() {
             val text = intent.getStringExtra(Intent.EXTRA_TEXT)
             intent.action = null
             if (streamUri != null) {
+                if (streamUri.scheme != "content") {
+                    Toast.makeText(
+                            this,
+                            "Blocked unsafe file URI scheme",
+                            Toast.LENGTH_LONG,
+                        )
+                        .show()
+                    return
+                }
                 requestedTab = 2
                 requestedSecuritySection = 0
                 Toast.makeText(this, "Quarantining shared file in Sandbox…", Toast.LENGTH_SHORT)
@@ -488,7 +497,7 @@ fun ActivityLog(p: Preferences) {
     }
     SwitchLine("Record blocked domains", enabledLog) { on ->
         c.save { it[logging] = on }
-        if (!on) appScope.launch { History.get(c).prune(Long.MAX_VALUE) }
+        if (!on) appScope.launch { History.wipeHits(c) }
     }
     Hint(
         "Optional local history for the last 24 hours. Turning it off clears the history. Daily totals stay on your device."

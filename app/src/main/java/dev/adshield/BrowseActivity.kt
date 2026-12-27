@@ -82,13 +82,12 @@ class BrowseActivity : ComponentActivity() {
             }
 
             // The initial screen never depends on the WebView provider or disk I/O.
+            // Load threatFilters BEFORE filters so BrowseStage.Opening never races ahead of phishing rules.
             LaunchedEffect(requestUrl != null, attempt) {
                 if (requestUrl == null) return@LaunchedEffect
                 try {
                     withContext(Dispatchers.IO) {
                         prefs.data.collect { p ->
-                            val lists = cachedLists((p[refreshed] ?: 0L) to p.lists())
-                            filters.value = Filter(lists, p[allowed].orEmpty(), p.blockRules())
                             val threatFile = File(filesDir, "threat.txt")
                             val threatSet =
                                 if (threatFile.exists())
@@ -97,8 +96,23 @@ class BrowseActivity : ComponentActivity() {
                                 else null
                             val threatEntries =
                                 threatSet ?: Filter.parse(assets.open("threat.txt"))
-                            threatFilters.value =
+                            val tf =
                                 Filter(threatEntries, p[allowed].orEmpty(), p[denied].orEmpty())
+                            threatFilters.value = tf
+                            val target = requestUrl
+                            if (phishingGuardOn && target != null) {
+                                val initialVerdict = assessPhishing(target, tf)
+                                if (
+                                    initialVerdict.blockedByDefault &&
+                                        initialVerdict.host !in bypassedPhishingHosts
+                                ) {
+                                    withContext(Dispatchers.Main) {
+                                        phishingBlock = initialVerdict
+                                    }
+                                }
+                            }
+                            val lists = cachedLists((p[refreshed] ?: 0L) to p.lists())
+                            filters.value = Filter(lists, p[allowed].orEmpty(), p.blockRules())
                         }
                     }
                 } catch (e: CancellationException) {
@@ -107,8 +121,8 @@ class BrowseActivity : ComponentActivity() {
                     failure = "Couldn’t load the ad and phishing filters. Try again."
                 }
             }
-            LaunchedEffect(stage, attempt) {
-                if (stage == BrowseStage.Opening) {
+            LaunchedEffect(stage, phishingBlock, attempt) {
+                if (stage == BrowseStage.Opening && phishingBlock == null) {
                     try {
                         browser = createBrowser()
                     } catch (e: RuntimeException) {
@@ -534,11 +548,18 @@ class BrowseActivity : ComponentActivity() {
                         view: WebView,
                         request: WebResourceRequest,
                     ): Boolean {
-                        if (!request.isForMainFrame) return request.url.scheme != "https"
                         val targetUrl = request.url.toString()
                         val bad = !safeWebUrl(targetUrl)
+                        if (!request.isForMainFrame) {
+                            if (bad) return true
+                            if (phishingGuardOn) {
+                                val subVerdict = assessPhishing(targetUrl, threatFilters.value)
+                                if (subVerdict.blockedByDefault) return true
+                            }
+                            return false
+                        }
                         if (bad) {
-                            notice = "Only HTTPS links can open in Browse."
+                            notice = "Only public HTTPS websites can open in Browse."
                             return true
                         }
                         if (phishingGuardOn) {
@@ -555,6 +576,12 @@ class BrowseActivity : ComponentActivity() {
                     }
 
                     override fun onPageStarted(v: WebView, url: String, icon: Bitmap?) {
+                        if (!safeWebUrl(url)) {
+                            v.stopLoading()
+                            busy = false
+                            notice = "Blocked non-HTTPS or local network page."
+                            return
+                        }
                         if (phishingGuardOn) {
                             val verdict = assessPhishing(url, threatFilters.value)
                             if (
@@ -626,19 +653,38 @@ class BrowseActivity : ComponentActivity() {
                         r: WebResourceRequest,
                     ): WebResourceResponse? {
                         val uri = r.url
+                        val targetUrl = uri.toString()
+                        if (!safeWebUrl(targetUrl)) {
+                            return WebResourceResponse(
+                                "text/plain",
+                                "UTF-8",
+                                403,
+                                "Blocked",
+                                mapOf("Cache-Control" to "no-store"),
+                                ByteArrayInputStream(ByteArray(0)),
+                            )
+                        }
                         val host = uri.host ?: return null
-                        if (phishingGuardOn && host !in bypassedPhishingHosts) {
-                            val tf = threatFilters.value
-                            if (tf != null && !tf.allowedHost(host) && tf.blocked(host)) {
-                                hits.update { it + 1 }
-                                return WebResourceResponse(
-                                    "text/plain",
-                                    "UTF-8",
-                                    403,
-                                    "Blocked",
-                                    mapOf("Cache-Control" to "no-store"),
-                                    ByteArrayInputStream(ByteArray(0)),
-                                )
+                        if (phishingGuardOn) {
+                            val allowBypass = r.isForMainFrame && host in bypassedPhishingHosts
+                            if (!allowBypass) {
+                                val tf = threatFilters.value
+                                val threatHit =
+                                    tf != null && !tf.allowedHost(host) && tf.blocked(host)
+                                val subframePhish =
+                                    !r.isForMainFrame &&
+                                        assessPhishing(targetUrl, tf).blockedByDefault
+                                if (threatHit || subframePhish) {
+                                    hits.update { it + 1 }
+                                    return WebResourceResponse(
+                                        "text/plain",
+                                        "UTF-8",
+                                        403,
+                                        "Blocked",
+                                        mapOf("Cache-Control" to "no-store"),
+                                        ByteArrayInputStream(ByteArray(0)),
+                                    )
+                                }
                             }
                         }
                         if (!filtering) return null
