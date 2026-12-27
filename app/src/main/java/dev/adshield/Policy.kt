@@ -71,13 +71,13 @@ data class FlowKey(val proto: Int, val src: InetSocketAddress, val dst: InetSock
 
         // Drop fragments and IP extension chains rather than forwarding packets without an owner
         // check.
-        fun parse(b: ByteArray): FlowKey? {
-            if (b.size < 28) return null
+        fun parse(b: ByteArray, size: Int = b.size): FlowKey? {
+            if (size < 28 || size > b.size) return null
             val six = b.u(0) ushr 4 == 6
             val off = if (six) 40 else 20
             if (six) {
-                if (b.size < 48 || b.word(4) + 40 != b.size) return null
-            } else if (b.u(0) != 69 || b.word(2) != b.size || b.word(6) and 0x3fff != 0) return null
+                if (size < 48 || b.word(4) + 40 != size) return null
+            } else if (b.u(0) != 69 || b.word(2) != size || b.word(6) and 0x3fff != 0) return null
             val proto = b.u(if (six) 6 else 9)
             if (proto != 17 && proto != 6) return null
             val len = if (six) 16 else 4
@@ -90,6 +90,36 @@ data class FlowKey(val proto: Int, val src: InetSocketAddress, val dst: InetSock
             )
         }
     }
+}
+
+/**
+ * Computes exact sleep duration until the next pause expiration or daily schedule boundary.
+ * Returns null when neither a pause nor a non-24h schedule is active so no timer wakeup runs.
+ */
+fun nextStateTransitionDelayMs(
+    scheduleEnabled: Boolean,
+    startMinute: Int,
+    endMinute: Int,
+    pauseUntilMs: Long,
+    nowMs: Long,
+    secondOfDay: Int = LocalTime.now().toSecondOfDay(),
+): Long? {
+    var best: Long? = null
+    if (pauseUntilMs > nowMs) {
+        best = (pauseUntilMs - nowMs).coerceAtLeast(50L)
+    }
+    if (scheduleEnabled && startMinute != endMinute) {
+        val secNow = secondOfDay.coerceIn(0, 86399)
+        fun secondsUntil(targetMin: Int): Int {
+            val targetSec = (targetMin.coerceIn(0, 1439)) * 60
+            val diff = targetSec - secNow
+            return if (diff > 0) diff else diff + 86400
+        }
+        val minSec = minOf(secondsUntil(startMinute), secondsUntil(endMinute))
+        val schedDelay = minOf(minSec * 1000L + 250L, 3_600_000L)
+        best = if (best == null) schedDelay else minOf(best, schedDelay)
+    }
+    return best
 }
 
 val riskyPorts = setOf(23, 135, 137, 138, 139, 445, 5555)

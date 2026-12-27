@@ -128,4 +128,67 @@ class PolicyTest {
         assertEquals("1.5k", compactCount(1500))
         assertEquals("2k", compactCount(2000))
     }
+
+    @Test
+    fun zeroCopyBufferParseAndExactScheduleSleep() {
+        val reusableBuffer = ByteArray(8192)
+        reusableBuffer[0] = 69
+        reusableBuffer.put(2, 28)
+        reusableBuffer[9] = 6
+        reusableBuffer.put(20, 44444)
+        reusableBuffer.put(22, 443)
+        java.net.InetAddress.getByName("198.51.100.10").address.copyInto(reusableBuffer, 16)
+        // Trailing stale bytes past n=28 must be ignored by zero-copy FlowKey.parse(buffer, n)
+        reusableBuffer.fill(99.toByte(), 28, 200)
+        val parsed = FlowKey.parse(reusableBuffer, 28)
+        assertNotNull(parsed)
+        assertEquals(443, parsed!!.dst.port)
+
+        // When neither pause nor schedule is active, timer sleep returns null (0 background wakeups)
+        assertNull(
+            nextStateTransitionDelayMs(
+                scheduleEnabled = false,
+                startMinute = 480,
+                endMinute = 1320,
+                pauseUntilMs = 0L,
+                nowMs = 1_000_000L,
+                secondOfDay = 3600,
+            )
+        )
+        // Equal start/end means all-day -> 0 schedule wakeups
+        assertNull(
+            nextStateTransitionDelayMs(
+                scheduleEnabled = true,
+                startMinute = 480,
+                endMinute = 480,
+                pauseUntilMs = 0L,
+                nowMs = 1_000_000L,
+                secondOfDay = 3600,
+            )
+        )
+        // 07:59:30 (28770s) until 08:00:00 (480m = 28800s) -> 30,250ms exact sleep
+        assertEquals(
+            30_250L,
+            nextStateTransitionDelayMs(
+                scheduleEnabled = true,
+                startMinute = 480,
+                endMinute = 1320,
+                pauseUntilMs = 0L,
+                nowMs = 1_000_000L,
+                secondOfDay = 28770,
+            ),
+        )
+        // Pause expiry sooner than schedule boundary takes precedence
+        assertEquals(
+            12_000L,
+            nextStateTransitionDelayMs(
+                scheduleEnabled = true,
+                startMinute = 480,
+                endMinute = 1320,
+                pauseUntilMs = 1_012_000L,
+                nowMs = 1_000_000L,
+                secondOfDay = 28770,
+            ),
+        )
+    }
 }

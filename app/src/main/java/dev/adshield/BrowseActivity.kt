@@ -35,7 +35,6 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.datastore.preferences.core.emptyPreferences
 import java.io.ByteArrayInputStream
-import java.io.File
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 
@@ -87,33 +86,47 @@ class BrowseActivity : ComponentActivity() {
                 if (requestUrl == null) return@LaunchedEffect
                 try {
                     withContext(Dispatchers.IO) {
-                        prefs.data.collect { p ->
-                            val threatFile = File(filesDir, "threat.txt")
-                            val threatSet =
-                                if (threatFile.exists())
-                                    runCatching { Filter.parse(threatFile.inputStream()) }
-                                        .getOrNull()
-                                else null
-                            val threatEntries =
-                                threatSet ?: Filter.parse(assets.open("threat.txt"))
-                            val tf =
-                                Filter(threatEntries, p[allowed].orEmpty(), p[denied].orEmpty())
-                            threatFilters.value = tf
-                            val target = requestUrl
-                            if (phishingGuardOn && target != null) {
-                                val initialVerdict = assessPhishing(target, tf)
-                                if (
-                                    initialVerdict.blockedByDefault &&
-                                        initialVerdict.host !in bypassedPhishingHosts
-                                ) {
-                                    withContext(Dispatchers.Main) {
-                                        phishingBlock = initialVerdict
+                        prefs.data
+                            .map { p ->
+                                listOf(
+                                    p[refreshed] ?: 0L,
+                                    p.lists(),
+                                    p[allowed].orEmpty(),
+                                    p[denied].orEmpty(),
+                                    p.blockRules(),
+                                )
+                            }
+                            .distinctUntilChanged()
+                            .collect { snapshot ->
+                                @Suppress("UNCHECKED_CAST")
+                                val refreshedTs = snapshot[0] as Long
+                                @Suppress("UNCHECKED_CAST")
+                                val listNames = snapshot[1] as List<String>
+                                @Suppress("UNCHECKED_CAST")
+                                val allowSet = snapshot[2] as Set<String>
+                                @Suppress("UNCHECKED_CAST")
+                                val denySet = snapshot[3] as Set<String>
+                                @Suppress("UNCHECKED_CAST")
+                                val blockSet = snapshot[4] as Set<String>
+
+                                val threatEntries = cachedFeed("threat")
+                                val tf = Filter(threatEntries, allowSet, denySet)
+                                threatFilters.value = tf
+                                val target = requestUrl
+                                if (phishingGuardOn && target != null) {
+                                    val initialVerdict = assessPhishing(target, tf)
+                                    if (
+                                        initialVerdict.blockedByDefault &&
+                                            initialVerdict.host !in bypassedPhishingHosts
+                                    ) {
+                                        withContext(Dispatchers.Main) {
+                                            phishingBlock = initialVerdict
+                                        }
                                     }
                                 }
+                                val feeds = cachedLists(refreshedTs to listNames)
+                                filters.value = Filter(feeds, allowSet, blockSet)
                             }
-                            val lists = cachedLists((p[refreshed] ?: 0L) to p.lists())
-                            filters.value = Filter(lists, p[allowed].orEmpty(), p.blockRules())
-                        }
                     }
                 } catch (e: CancellationException) {
                     throw e
@@ -497,6 +510,8 @@ class BrowseActivity : ComponentActivity() {
                 allowFileAccess = false
                 allowContentAccess = false
                 mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                cacheMode = WebSettings.LOAD_DEFAULT
+                mediaPlaybackRequiresUserGesture = true
                 javaScriptEnabled = true
                 domStorageEnabled = true
                 javaScriptCanOpenWindowsAutomatically = false
@@ -761,12 +776,21 @@ class BrowseActivity : ComponentActivity() {
 
     override fun onPause() {
         browser?.onPause()
+        browser?.pauseTimers()
         super.onPause()
     }
 
     override fun onResume() {
         super.onResume()
+        browser?.resumeTimers()
         browser?.onResume()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_UI_HIDDEN) {
+            browser?.clearCache(false)
+        }
     }
 
     override fun onDestroy() {

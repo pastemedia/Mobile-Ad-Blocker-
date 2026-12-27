@@ -8,9 +8,11 @@ object Relay {
 
     external fun begin(): Long
 
+    external fun stop(id: Long)
+
     external fun end(id: Long)
 
-    external fun send(id: Long, frame: ByteArray)
+    external fun send(id: Long, frame: ByteArray, length: Int = frame.size)
 
     external fun receive(id: Long, frame: ByteArray): Int
 }

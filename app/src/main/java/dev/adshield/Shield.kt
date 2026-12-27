@@ -108,6 +108,9 @@ class Shield : VpnService() {
     private var timer: Job? = null
     private val transports = MutableStateFlow<Pair<Network?, Int>>(null to 0)
     @Volatile private var config = androidx.datastore.preferences.core.emptyPreferences()
+    private val dnsCache = DnsCache(512)
+    private val inFlightLock = Any()
+    private val inFlightDns = HashMap<String, CompletableDeferred<ByteArray>>()
 
     private fun syncNetworks() {
         val chosen =
@@ -158,6 +161,8 @@ class Shield : VpnService() {
         activeTransport.value = chosen?.transport ?: 0
         transports.value = chosen?.key to (chosen?.transport ?: 0)
         if (prev != chosen?.key) {
+            dnsCache.clear()
+            clearDotPool()
             runCatching { setUnderlyingNetworks(chosen?.key?.let { arrayOf(it) }) }
         }
     }
@@ -296,12 +301,20 @@ class Shield : VpnService() {
                 monitor =
                     scope.launch {
                         var version: Pair<Long, List<String>>? = null
+                        var currentFeeds: List<Set<String>> = emptyList()
+                        var prevResolver: String? = null
                         var route: List<Any?>? = null
                         try {
                             prefs.data
                                 .combine(transports) { conf, net -> conf to net }
                                 .collect { (conf, net) ->
                                     config = conf
+                                    val resMode = conf[resolver] ?: "System"
+                                    if (prevResolver != null && prevResolver != resMode) {
+                                        dnsCache.clear()
+                                        clearDotPool()
+                                    }
+                                    prevResolver = resMode
                                     val wifi = conf[noWifi].orEmpty()
                                     val mobile = conf[noData].orEmpty()
                                     val restricted =
@@ -327,12 +340,18 @@ class Shield : VpnService() {
                                             if (needRelay) net else null,
                                         )
                                     val v = (conf[refreshed] ?: 0L) to conf.lists()
-                                    val names =
-                                        if (version == v) filter.entries
-                                        else withContext(Dispatchers.IO) { cachedLists(v) }
-                                    version = v
+                                    if (version != v) {
+                                        currentFeeds =
+                                            withContext(Dispatchers.IO) { cachedLists(v) }
+                                        version = v
+                                        dnsCache.clear()
+                                    }
                                     filter =
-                                        Filter(names, conf[allowed].orEmpty(), conf.blockRules())
+                                        Filter(
+                                            currentFeeds,
+                                            conf[allowed].orEmpty(),
+                                            conf.blockRules(),
+                                        )
                                     logEnabled = conf[logging] == true
                                     if (route != next) {
                                         val uids =
@@ -371,14 +390,31 @@ class Shield : VpnService() {
 
     private fun resetTimer() {
         timer?.cancel()
-        show(current())
+        val nowState = current()
+        if (descriptor != null || status.value != nowState) show(nowState)
+        val initialDelay =
+            nextStateTransitionDelayMs(
+                scheduleEnabled = config[scheduleOn] == true,
+                startMinute = config[startAt] ?: 480,
+                endMinute = config[stopAt] ?: 1320,
+                pauseUntilMs = until,
+                nowMs = System.currentTimeMillis(),
+            ) ?: return
         timer =
             scope.launch {
-                while (isActive) {
-                    if (descriptor != null && status.value != current()) show(current())
-                    val now = System.currentTimeMillis()
-                    val next = if (config[scheduleOn] == true) 60000 - now % 60000 else 3600000L
-                    delay(if (until > now) minOf(until - now, next) else next)
+                var waitMs: Long? = initialDelay
+                while (isActive && waitMs != null) {
+                    delay(waitMs)
+                    val s = current()
+                    if (descriptor != null && status.value != s) show(s)
+                    waitMs =
+                        nextStateTransitionDelayMs(
+                            scheduleEnabled = config[scheduleOn] == true,
+                            startMinute = config[startAt] ?: 480,
+                            endMinute = config[stopAt] ?: 1320,
+                            pauseUntilMs = until,
+                            nowMs = System.currentTimeMillis(),
+                        )
                 }
             }
     }
@@ -449,6 +485,10 @@ class Shield : VpnService() {
         val labels = android.util.LruCache<Int, String>(256)
         val handle = if (!needRelay) 0L else Relay.begin().also { check(it != 0L) }
         relayRunning.value = handle != 0L
+        val cancelHook =
+            if (handle != 0L)
+                currentCoroutineContext().job.invokeOnCompletion { Relay.stop(handle) }
+            else null
         try {
             coroutineScope {
                 if (handle != 0L)
@@ -461,22 +501,22 @@ class Shield : VpnService() {
                         }
                     }
                 while (isActive) {
-                    if (Os.poll(poll, if (handle == 0L) 30000 else 3000) == 0) continue
+                    if (Os.poll(poll, 60000) == 0) continue
                     ensureActive()
                     val n = Os.read(fd, buffer, 0, buffer.size)
                     check(n > 0)
-                    val raw = buffer.copyOf(n)
-                    val flow = FlowKey.parse(raw) ?: continue
+                    val flow = FlowKey.parse(buffer, n) ?: continue
                     if (flow.suspicious) bypassWarning.value = true
                     val now = SystemClock.elapsedRealtime()
+                    val v4 = buffer.u(0) == 69
                     val syn =
                         flow.proto == 6 &&
-                            n > (if (raw.u(0) == 69) 33 else 53) &&
-                            raw.u(if (raw.u(0) == 69) 33 else 53) and 2 != 0
+                            n > (if (v4) 33 else 53) &&
+                            buffer.u(if (v4) 33 else 53) and 2 != 0
                     val uid =
                         owners
                             .get(flow)
-                            ?.takeIf { !syn && !flow.dns && now - it.second < 10000 }
+                            ?.takeIf { !syn && !flow.dns && now - it.second < 60000L }
                             ?.first
                             ?: runCatching {
                                     cm.getConnectionOwnerUid(flow.proto, flow.src, flow.dst)
@@ -505,10 +545,10 @@ class Shield : VpnService() {
                                 !flow.dst.address.isMulticastAddress &&
                                 !flow.dst.address.isAnyLocalAddress
                         )
-                            Relay.send(handle, raw)
+                            Relay.send(handle, buffer, n)
                         continue
                     }
-                    val packet = runCatching { Datagram(raw) }.getOrNull() ?: continue
+                    val packet = runCatching { Datagram(buffer, n) }.getOrNull() ?: continue
                     slots.acquire()
                     launch {
                         try {
@@ -517,7 +557,7 @@ class Shield : VpnService() {
                                 current() == Status.Active &&
                                     uid !in dnsExcludedUids &&
                                     filter.blocked(q.name)
-                            val answer = if (block) q.error(3) else resolve(q)
+                            val answer = if (block) q.error(3) else resolveCached(q)
                             ensureActive()
                             val reply =
                                 packet.reply(
@@ -534,8 +574,11 @@ class Shield : VpnService() {
                                                     ?.singleOrNull())
                                             .let { it ?: "Unattributed" }
                                             .also { labels.put(uid, it) }
-                                History.get(this@Shield)
-                                    .record(if (logEnabled) q.name else null, name)
+                                StatsBatcher.recordBlocked(
+                                    this@Shield,
+                                    if (logEnabled) q.name else null,
+                                    name,
+                                )
                             }
                         } finally {
                             slots.release()
@@ -544,12 +587,46 @@ class Shield : VpnService() {
                 }
             }
         } finally {
+            cancelHook?.dispose()
             relayRunning.value = false
             if (handle != 0L) Relay.end(handle)
         }
     }
 
-    private suspend fun resolve(q: Question): ByteArray {
+    private suspend fun resolveCached(q: Question): ByteArray {
+        val now = SystemClock.elapsedRealtime()
+        dnsCache.get(q, now)?.let {
+            return it
+        }
+        val key = q.cacheKey
+        val (deferred, owner) =
+            synchronized(inFlightLock) {
+                val existing = inFlightDns[key]
+                if (existing != null) existing to false
+                else {
+                    val created = CompletableDeferred<ByteArray>()
+                    inFlightDns[key] = created
+                    created to true
+                }
+            }
+        if (!owner) {
+            val shared = runCatching { deferred.await() }.getOrElse { return q.error(2) }
+            return shared.clone().apply { put(0, q.bytes.word(0)) }
+        }
+        return try {
+            val fresh = resolveUpstream(q)
+            dnsCache.put(q, fresh, SystemClock.elapsedRealtime())
+            deferred.complete(fresh)
+            fresh
+        } catch (t: Throwable) {
+            deferred.completeExceptionally(t)
+            throw t
+        } finally {
+            synchronized(inFlightLock) { inFlightDns.remove(key) }
+        }
+    }
+
+    private suspend fun resolveUpstream(q: Question): ByteArray {
         val network = upstream ?: return q.error(2)
         val mode = config[resolver] ?: "System"
         if (mode != "System")
@@ -593,12 +670,22 @@ class Shield : VpnService() {
     private fun finishService(s: Status) {
         status.value = s
         appScope.launch {
+            StatsBatcher.flushNow(this@Shield)
             prefs.edit {
                 it[enabled] = false
                 it[pause] = 0
             }
         }
         stopSelf()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_BACKGROUND) {
+            dnsCache.clear()
+            clearDotPool()
+            trimFeedCache(config.lists())
+        }
     }
 
     override fun onRevoke() {
@@ -610,7 +697,9 @@ class Shield : VpnService() {
         captivePortalWarning.value = false
         activeTransport.value = 0
         relayRunning.value = false
+        dnsCache.clear()
         clearDotPool()
+        appScope.launch { StatsBatcher.flushNow(applicationContext) }
         scope.cancel()
         descriptor?.close()
         runCatching { cm.unregisterNetworkCallback(callback) }

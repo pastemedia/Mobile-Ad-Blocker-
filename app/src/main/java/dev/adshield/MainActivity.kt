@@ -160,14 +160,25 @@ class MainActivity : ComponentActivity() {
         consumeNavigationIntent(intent)
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_UI_HIDDEN) {
+            SecuritySessionStore.trimMemory()
+            if (!status.value.running()) {
+                trimFeedCache()
+            }
+        }
+    }
+
     override fun onCreate(saved: Bundle?) {
         super.onCreate(saved)
         if (saved == null) consumeNavigationIntent(intent)
         enableEdgeToEdge()
-        schedule(this)
         setContent {
             AdShieldTheme {
                 val conf by prefs.data.collectAsState(initial = emptyPreferences())
+                val wifiOnly = conf[wifiOnlyUpdates] != false
+                LaunchedEffect(wifiOnly) { schedule(this@MainActivity, wifiOnly) }
                 var page by rememberSaveable { mutableIntStateOf(0) }
                 LaunchedEffect(requestedTab) {
                     if (requestedTab in 0..4) {
@@ -494,13 +505,15 @@ fun ActivityLog(p: Preferences) {
     val enabledLog = p[logging] == true
     var query by rememberSaveable { mutableStateOf("") }
     val hits by remember { History.get(c).recent() }.collectAsState(emptyList())
-    val now by
-        produceState(System.currentTimeMillis()) {
-            while (true) {
-                value = System.currentTimeMillis()
-                delay(30000)
-            }
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(enabledLog, hits.isNotEmpty()) {
+        now = System.currentTimeMillis()
+        if (!enabledLog || hits.isEmpty()) return@LaunchedEffect
+        while (true) {
+            delay(60000L)
+            now = System.currentTimeMillis()
         }
+    }
     val visible = hits.filter { it.time > now - 86400000 }
     var appNames by remember { mutableStateOf(emptyMap<String, String>()) }
     LaunchedEffect(visible) {
@@ -611,8 +624,12 @@ fun Settings(p: Preferences) {
             SwitchLine("Resume after reboot", p[boot] == true) { on -> c.save { it[boot] = on } }
             Hint("Restarts only if protection was running and VPN permission is still granted.")
             SwitchLine("Daily updates", p[updates] != false) { on -> c.save { it[updates] = on } }
+            SwitchLine("Wi-Fi only background updates", p[wifiOnlyUpdates] != false) { on ->
+                c.save { it[wifiOnlyUpdates] = on }
+            }
             Hint(
-                "HaGeZi • ${p.lists().joinToString()} • GPL v3\n" +
+                "Saves mobile data & battery using HTTP ETag delta checks. 'Update now' works on any active connection.\n" +
+                    "HaGeZi • ${p.lists().joinToString()} • GPL v3\n" +
                     (p[refreshed]?.let {
                         "Updated " + DateFormat.getDateTimeInstance().format(java.util.Date(it))
                     } ?: "Bundled list")

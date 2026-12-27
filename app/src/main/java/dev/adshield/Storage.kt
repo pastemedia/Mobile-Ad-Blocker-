@@ -8,9 +8,11 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.work.*
 import java.io.File
+import java.net.HttpURLConnection
 import java.net.URL
 import java.time.LocalDate
 import java.util.concurrent.TimeUnit
+import java.util.zip.GZIPInputStream
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 
@@ -47,10 +49,12 @@ abstract class Stats {
 
     @Insert(onConflict = OnConflictStrategy.IGNORE) abstract suspend fun add(day: Daily)
 
-    @Query("UPDATE Daily SET count=count+1 WHERE day=:day")
-    abstract suspend fun increment(day: String)
+    @Query("UPDATE Daily SET count=count+:delta WHERE day=:day")
+    abstract suspend fun incrementBy(day: String, delta: Long)
 
     @Insert abstract suspend fun log(hit: Hit)
+
+    @Insert abstract suspend fun logAll(hits: List<Hit>)
 
     @Query("DELETE FROM Hit WHERE time<=:cutoff OR id <= (SELECT MAX(id)-500 FROM Hit)")
     abstract suspend fun prune(cutoff: Long = System.currentTimeMillis() - 86400000L)
@@ -59,19 +63,110 @@ abstract class Stats {
 
     @Insert(onConflict = OnConflictStrategy.IGNORE) abstract suspend fun createApp(row: AppCount)
 
-    @Query("UPDATE AppCount SET count=count+1 WHERE app=:app")
-    abstract suspend fun bump(app: String)
+    @Query("UPDATE AppCount SET count=count+:delta WHERE app=:app")
+    abstract suspend fun bumpBy(app: String, delta: Long)
 
     @Transaction
     open suspend fun record(host: String?, app: String) {
         createApp(AppCount(app, 0))
-        bump(app)
+        bumpBy(app, 1L)
         val day = LocalDate.now().toString()
         add(Daily(day, 0))
-        increment(day)
+        incrementBy(day, 1L)
         if (host != null) {
             log(Hit(time = System.currentTimeMillis(), host = host, app = app))
             prune()
+        }
+    }
+
+    @Transaction
+    open suspend fun flushBatch(
+        dailyDeltas: Map<String, Long>,
+        appDeltas: Map<String, Long>,
+        hits: List<Hit>,
+        shouldPrune: Boolean,
+    ) {
+        for ((day, delta) in dailyDeltas) {
+            if (delta > 0L) {
+                add(Daily(day, 0))
+                incrementBy(day, delta)
+            }
+        }
+        for ((app, delta) in appDeltas) {
+            if (delta > 0L) {
+                createApp(AppCount(app, 0))
+                bumpBy(app, delta)
+            }
+        }
+        if (hits.isNotEmpty()) {
+            logAll(hits)
+        }
+        if (shouldPrune) {
+            prune()
+        }
+    }
+}
+
+/**
+ * Coalesces blocked-DNS statistics in memory and commits a single SQLite transaction every 5 seconds
+ * (or immediately on burst/shutdown), eliminating per-packet flash-disk wakeups during ad retry storms.
+ */
+object StatsBatcher {
+    private val lock = Any()
+    private val pendingDaily = HashMap<String, Long>()
+    private val pendingApps = HashMap<String, Long>()
+    private val pendingHits = ArrayList<Hit>()
+    private var flushJob: Job? = null
+    private var lastPruneMs = 0L
+
+    fun recordBlocked(context: Context, hostToLog: String?, app: String) {
+        val appCtx = context.applicationContext
+        val today = LocalDate.now().toString()
+        val now = System.currentTimeMillis()
+        var immediate = false
+        synchronized(lock) {
+            pendingDaily[today] = (pendingDaily[today] ?: 0L) + 1L
+            pendingApps[app] = (pendingApps[app] ?: 0L) + 1L
+            if (hostToLog != null) {
+                if (pendingHits.size >= 256) pendingHits.removeAt(0)
+                pendingHits.add(Hit(time = now, host = hostToLog, app = app))
+                if (pendingHits.size >= 32) immediate = true
+            }
+            if (flushJob?.isActive != true || immediate) {
+                flushJob?.cancel()
+                flushJob =
+                    appScope.launch {
+                        if (!immediate) delay(5000L)
+                        flushNow(appCtx)
+                    }
+            }
+        }
+    }
+
+    fun clearPendingHits() {
+        synchronized(lock) { pendingHits.clear() }
+    }
+
+    suspend fun flushNow(context: Context) {
+        val dailySnap: Map<String, Long>
+        val appSnap: Map<String, Long>
+        val hitsSnap: List<Hit>
+        val doPrune: Boolean
+        val now = System.currentTimeMillis()
+        synchronized(lock) {
+            if (pendingDaily.isEmpty() && pendingApps.isEmpty() && pendingHits.isEmpty()) return
+            dailySnap = HashMap(pendingDaily)
+            appSnap = HashMap(pendingApps)
+            hitsSnap = ArrayList(pendingHits)
+            pendingDaily.clear()
+            pendingApps.clear()
+            pendingHits.clear()
+            doPrune = hitsSnap.isNotEmpty() && (now - lastPruneMs >= 300_000L)
+            if (doPrune) lastPruneMs = now
+        }
+        runCatching {
+            History.get(context.applicationContext)
+                .flushBatch(dailySnap, appSnap, hitsSnap, doPrune)
         }
     }
 }
@@ -118,6 +213,8 @@ abstract class History : RoomDatabase() {
         fun get(c: Context): Stats = database(c).stats()
 
         suspend fun wipeHits(c: Context) {
+            StatsBatcher.clearPendingHits()
+            StatsBatcher.flushNow(c)
             val db = database(c)
             db.stats().prune(Long.MAX_VALUE)
             runCatching {
@@ -129,40 +226,49 @@ abstract class History : RoomDatabase() {
     }
 }
 
-fun schedule(c: Context) {
-    WorkManager.getInstance(c)
-        .enqueueUniquePeriodicWork(
-            "releases",
-            ExistingPeriodicWorkPolicy.KEEP,
-            PeriodicWorkRequestBuilder<ReleaseCheck>(24, TimeUnit.HOURS)
-                .setConstraints(
-                    Constraints.Builder()
-                        .setRequiredNetworkType(NetworkType.UNMETERED)
-                        .setRequiresBatteryNotLow(true)
-                        .build()
-                )
-                .build(),
-        )
-    val work =
+fun schedule(c: Context, wifiOnly: Boolean = true) {
+    val wm = WorkManager.getInstance(c)
+    wm.enqueueUniquePeriodicWork(
+        "releases",
+        ExistingPeriodicWorkPolicy.KEEP,
+        PeriodicWorkRequestBuilder<ReleaseCheck>(24, TimeUnit.HOURS)
+            .setConstraints(
+                Constraints.Builder()
+                    .setRequiredNetworkType(NetworkType.UNMETERED)
+                    .setRequiresBatteryNotLow(true)
+                    .build()
+            )
+            .build(),
+    )
+    val updateWork =
         PeriodicWorkRequestBuilder<Refresh>(24, TimeUnit.HOURS)
             .setInitialDelay(24, TimeUnit.HOURS)
             .setConstraints(
-                Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
+                Constraints.Builder()
+                    .setRequiredNetworkType(
+                        if (wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED
+                    )
+                    .setRequiresBatteryNotLow(true)
+                    .build()
             )
             .build()
-    WorkManager.getInstance(c)
-        .enqueueUniquePeriodicWork("normal", ExistingPeriodicWorkPolicy.KEEP, work)
-    WorkManager.getInstance(c)
-        .enqueueUniquePeriodicWork(
-            "prune",
-            ExistingPeriodicWorkPolicy.KEEP,
-            PeriodicWorkRequestBuilder<Cleanup>(1, TimeUnit.HOURS).build(),
-        )
+    wm.enqueueUniquePeriodicWork("normal", ExistingPeriodicWorkPolicy.UPDATE, updateWork)
+    // Prune at most once per 24h while battery is healthy instead of waking the app every hour.
+    wm.enqueueUniquePeriodicWork(
+        "prune",
+        ExistingPeriodicWorkPolicy.UPDATE,
+        PeriodicWorkRequestBuilder<Cleanup>(24, TimeUnit.HOURS)
+            .setInitialDelay(24, TimeUnit.HOURS)
+            .setConstraints(Constraints.Builder().setRequiresBatteryNotLow(true).build())
+            .build(),
+    )
 }
 
 class Cleanup(c: Context, p: WorkerParameters) : CoroutineWorker(c, p) {
     override suspend fun doWork(): Result {
-        History.get(applicationContext).prune()
+        val appCtx = applicationContext
+        if (!appCtx.getDatabasePath("history").exists()) return Result.success()
+        History.get(appCtx).prune()
         return Result.success()
     }
 }
@@ -171,11 +277,17 @@ class Refresh(c: Context, p: WorkerParameters) : CoroutineWorker(c, p) {
     override suspend fun doWork(): Result =
         withContext(Dispatchers.IO) {
             val c = applicationContext
-            if (!inputData.getBoolean("manual", false) && c.prefs.data.first()[updates] == false)
-                return@withContext Result.success()
-            val selected = c.prefs.data.first().lists()
+            val conf = c.prefs.data.first()
+            val isManual = inputData.getBoolean("manual", false)
+            if (!isManual && conf[updates] == false) return@withContext Result.success()
+            val selected = conf.lists()
+            val newEtags = HashMap<String, String>()
+            val newLastMods = HashMap<String, String>()
+            var changedAny = false
             try {
                 for (name in selected) {
+                    val targetFile = File(c.filesDir, "$name.txt")
+                    val hasLocal = targetFile.exists()
                     val temp = File.createTempFile("list", ".tmp", c.filesDir)
                     try {
                         val conn =
@@ -188,8 +300,26 @@ class Refresh(c: Context, p: WorkerParameters) : CoroutineWorker(c, p) {
                             conn.connectTimeout = 12000
                             conn.readTimeout = 20000
                             conn.instanceFollowRedirects = false
-                            require(conn.responseCode == 200)
-                            conn.inputStream.use { input ->
+                            conn.setRequestProperty("Accept-Encoding", "gzip")
+                            if (hasLocal) {
+                                conf[feedEtagKey(name)]?.takeIf { it.isNotBlank() }?.let {
+                                    conn.setRequestProperty("If-None-Match", it)
+                                }
+                                conf[feedLastModKey(name)]?.takeIf { it.isNotBlank() }?.let {
+                                    conn.setRequestProperty("If-Modified-Since", it)
+                                }
+                            }
+                            val code = conn.responseCode
+                            if (code == HttpURLConnection.HTTP_NOT_MODIFIED && hasLocal) {
+                                conn.inputStream?.close()
+                                continue
+                            }
+                            require(code == HttpURLConnection.HTTP_OK)
+                            val rawStream =
+                                if (conn.contentEncoding.equals("gzip", ignoreCase = true))
+                                    GZIPInputStream(conn.inputStream)
+                                else conn.inputStream
+                            rawStream.use { input ->
                                 temp.outputStream().use { out ->
                                     val buf = ByteArray(16384)
                                     var total = 0
@@ -202,18 +332,29 @@ class Refresh(c: Context, p: WorkerParameters) : CoroutineWorker(c, p) {
                                     }
                                 }
                             }
+                            conn.getHeaderField("ETag")?.takeIf { it.isNotBlank() }?.let {
+                                newEtags[name] = it
+                            }
+                            conn.getHeaderField("Last-Modified")?.takeIf { it.isNotBlank() }?.let {
+                                newLastMods[name] = it
+                            }
                         } finally {
                             conn.disconnect()
                         }
                         Filter.parse(temp.inputStream())
-                        check(temp.renameTo(File(c.filesDir, "$name.txt")))
+                        check(temp.renameTo(targetFile))
+                        changedAny = true
                     } finally {
                         temp.delete()
                     }
                 }
                 c.prefs.edit {
-                    it[refreshed] = System.currentTimeMillis()
+                    if (changedAny || it[refreshed] == null) {
+                        it[refreshed] = System.currentTimeMillis()
+                    }
                     it[updateError] = false
+                    for ((feed, etag) in newEtags) it[feedEtagKey(feed)] = etag
+                    for ((feed, lm) in newLastMods) it[feedLastModKey(feed)] = lm
                 }
                 Result.success()
             } catch (e: Exception) {

@@ -58,12 +58,7 @@ private fun riskColor(level: RiskLevel): Color {
 private suspend fun loadLocalThreatFilter(context: Context, p: Preferences): Filter? =
     withContext(Dispatchers.IO) {
         runCatching {
-                val f = File(context.filesDir, "threat.txt")
-                val custom =
-                    if (f.exists()) runCatching { Filter.parse(f.inputStream()) }.getOrNull()
-                    else null
-                val entries = custom ?: Filter.parse(context.assets.open("threat.txt"))
-                Filter(entries, p[allowed].orEmpty(), p[denied].orEmpty())
+                Filter(context.cachedFeed("threat"), p[allowed].orEmpty(), p[denied].orEmpty())
             }
             .getOrNull()
     }
@@ -87,8 +82,8 @@ internal object SecuritySessionStore {
     private val _lastFileReport = MutableStateFlow<FileScanReport?>(null)
     val lastFileReport: StateFlow<FileScanReport?> = _lastFileReport
 
-    private val _fileScanError = MutableStateFlow<String?>(null)
-    val fileScanError: StateFlow<String?> = _fileScanError
+    private val _fileScanErr = MutableStateFlow<String?>(null)
+    val fileScanError: StateFlow<String?> = _fileScanErr
 
     private val _phishingInput = MutableStateFlow("")
     val phishingInput: StateFlow<String> = _phishingInput
@@ -110,6 +105,22 @@ internal object SecuritySessionStore {
 
     private val _selectedFolderUris = MutableStateFlow<Set<String>>(emptySet())
     val selectedFolderUris: StateFlow<Set<String>> = _selectedFolderUris
+
+    fun trimMemory() {
+        if (!_scanningApps.value) _appReports.value = null
+        if (!_scanningFile.value) {
+            _lastFileReport.value = null
+            _fileScanErr.value = null
+        }
+        if (!_scanningFolder.value) {
+            _folderScanResult.value = null
+            _selectedFolderUris.value = emptySet()
+        }
+        if (!_phishingChecking.value && _phishingInput.value.isBlank()) {
+            _phishingAssessments.value = emptyList()
+            _phishingNoLinks.value = false
+        }
+    }
 
     fun startAppScan(context: Context) {
         if (_scanningApps.value) return
@@ -133,7 +144,7 @@ internal object SecuritySessionStore {
         if (_scanningFile.value) return
         val appCtx = context.applicationContext
         _scanningFile.value = true
-        _fileScanError.value = null
+        _fileScanErr.value = null
         appScope.launch {
             try {
                 val cr = appCtx.contentResolver
@@ -161,7 +172,7 @@ internal object SecuritySessionStore {
                 }
             } catch (e: Exception) {
                 _lastFileReport.value = null
-                _fileScanError.value = describeTransferFailure(e)
+                _fileScanErr.value = describeTransferFailure(e)
             } finally {
                 _scanningFile.value = false
             }
@@ -170,7 +181,7 @@ internal object SecuritySessionStore {
 
     fun dismissFileReport() {
         _lastFileReport.value = null
-        _fileScanError.value = null
+        _fileScanErr.value = null
     }
 
     fun setPhishingInput(value: String) {

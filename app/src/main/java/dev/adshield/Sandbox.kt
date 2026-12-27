@@ -351,13 +351,7 @@ object SandboxStore {
         withContext(Dispatchers.IO) {
             runCatching {
                     val p = context.prefs.data.first()
-                    val threatFile = File(context.filesDir, "threat.txt")
-                    val set =
-                        if (threatFile.exists())
-                            runCatching { Filter.parse(threatFile.inputStream()) }.getOrNull()
-                        else null
-                    val entries = set ?: Filter.parse(context.assets.open("threat.txt"))
-                    Filter(entries, p[allowed].orEmpty(), p[denied].orEmpty())
+                    Filter(context.cachedFeed("threat"), p[allowed].orEmpty(), p[denied].orEmpty())
                 }
                 .getOrNull()
         }

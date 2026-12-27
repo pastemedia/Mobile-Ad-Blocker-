@@ -21,6 +21,7 @@ class BackupTest {
                 phishingGuard to false,
                 blockRiskyPorts to true,
                 strictDns to true,
+                wifiOnlyUpdates to false,
             )
         val dest = mutablePreferencesOf()
         restore(backup(p), dest)
@@ -31,6 +32,7 @@ class BackupTest {
         assertEquals(false, dest[phishingGuard])
         assertEquals(true, dest[blockRiskyPorts])
         assertEquals(true, dest[strictDns])
+        assertEquals(false, dest[wifiOnlyUpdates])
     }
 
     @Test

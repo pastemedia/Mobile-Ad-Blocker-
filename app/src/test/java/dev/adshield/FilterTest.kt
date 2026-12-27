@@ -125,4 +125,70 @@ class FilterTest {
     @Test fun ipv4() = packet(20)
 
     @Test fun ipv6() = packet(40)
+
+    @Test
+    fun packedDomainSetAndMultiFeedZeroCopyFilter() {
+        val normalSet = Filter.parse(File("src/main/assets/normal.txt").inputStream())
+        val threatSet = Filter.parse(File("src/main/assets/threat.txt").inputStream())
+        assertTrue(normalSet is PackedDomainSet)
+        assertTrue(threatSet is PackedDomainSet)
+
+        // Verify iterator and contains consistency on PackedDomainSet
+        val sample = normalSet.iterator().next()
+        assertTrue(sample in normalSet)
+        assertTrue(sample.uppercase() in normalSet)
+
+        val multi =
+            Filter(
+                feeds = listOf(normalSet, threatSet),
+                allow = setOf("allow.doubleclick.net"),
+                deny = setOf("custom-bad.example"),
+            )
+        assertTrue(multi.blocked("GoogleAds.G.DoubleClick.Net."))
+        assertFalse(multi.blocked("sub.allow.doubleclick.net"))
+        assertTrue(multi.blocked("tracker.custom-bad.example"))
+        assertFalse(multi.blocked("www.wikipedia.org"))
+    }
+
+    @Test
+    fun dnsResponseCacheRespectsTtlRewritesTxIdAndSkipsServfail() {
+        val q1 = Question(dns)
+        val q2 = Question(dns.clone().apply { put(0, 0x7788) })
+
+        // Build a valid NOERROR DNS response with 1 answer RR (A record, TTL = 60s)
+        val validResp =
+            ByteArray(dns.size + 16).apply {
+                dns.copyInto(this, 0)
+                put(2, 0x8180) // QR=1, RD=1, RA=1, NOERROR
+                put(6, 1) // ANCOUNT = 1
+                val rr = dns.size
+                put(rr, 0xC00C) // Name pointer to offset 12
+                put(rr + 2, 1) // TYPE A
+                put(rr + 4, 1) // CLASS IN
+                put(rr + 6, 0)
+                put(rr + 8, 60) // TTL = 60s
+                put(rr + 10, 4) // RDLENGTH = 4
+                this[rr + 12] = 93.toByte()
+                this[rr + 13] = 184.toByte()
+                this[rr + 14] = 216.toByte()
+                this[rr + 15] = 34.toByte()
+            }
+        assertEquals(60, extractDnsCacheTtlSeconds(validResp))
+
+        val cache = DnsCache(maxEntries = 2)
+        cache.put(q1, validResp, nowMs = 1_000L)
+        val hit = cache.get(q2, nowMs = 30_000L)
+        assertNotNull(hit)
+        assertEquals(0x7788, hit!!.word(0)) // Transaction ID rewritten for caller q2
+        assertNull(cache.get(q2, nowMs = 62_000L)) // Expired after 60s TTL
+
+        // SERVFAIL (rcode 2) and truncated (TC=1) responses must never be cached
+        val servfail = q1.error(2)
+        assertNull(extractDnsCacheTtlSeconds(servfail))
+        cache.put(q1, servfail, nowMs = 1_000L)
+        assertNull(cache.get(q1, nowMs = 1_500L))
+
+        val truncated = validResp.clone().apply { this[2] = (u(2) or 0x02).toByte() }
+        assertNull(extractDnsCacheTtlSeconds(truncated))
+    }
 }

@@ -36,7 +36,7 @@ private class PooledDot(
     val touchedMs: Long,
 ) {
     fun alive(nowMs: Long) =
-        nowMs - touchedMs < 25_000L &&
+        nowMs - touchedMs < 55_000L &&
             !socket.isClosed &&
             socket.isConnected &&
             !socket.isInputShutdown &&
@@ -142,13 +142,16 @@ private fun queryDoh(network: Network, endpoint: String, data: ByteArray): ByteA
         conn.setRequestProperty("Accept", "application/dns-message")
         conn.setFixedLengthStreamingMode(data.size)
         conn.outputStream.use { it.write(data) }
-        require(
-            conn.responseCode == 200 &&
-                conn.contentType?.startsWith("application/dns-message") == true
-        )
+        val code = conn.responseCode
+        if (code != 200 || conn.contentType?.startsWith("application/dns-message") != true) {
+            runCatching { conn.errorStream?.close() }
+            error("DoH HTTP $code")
+        }
+        // Closing inputStream without calling conn.disconnect() returns the TLS/HTTP2 socket to Android's keep-alive pool.
         conn.inputStream.bytes(8144)
-    } finally {
+    } catch (e: Exception) {
         conn.disconnect()
+        throw e
     }
 }
 
@@ -175,13 +178,16 @@ fun encrypted(network: Network, q: Question, mode: String, preferV6: Boolean = f
 
 private const val REPO = "pastemedia/Mobile-Ad-Blocker-"
 
-private fun fetch(url: String): InputStream {
-    val c = URL(url).openConnection(Proxy.NO_PROXY) as HttpsURLConnection
-    c.setRequestProperty("User-Agent", "AdShield-Android")
-    c.connectTimeout = 12000
-    c.readTimeout = 30000
-    return c.inputStream
-}
+private fun openGitHubHttps(url: String, ifNoneMatch: String? = null): HttpsURLConnection =
+    (URL(url).openConnection(Proxy.NO_PROXY) as HttpsURLConnection).apply {
+        setRequestProperty("User-Agent", "AdShield-Android")
+        if (!ifNoneMatch.isNullOrBlank()) {
+            setRequestProperty("If-None-Match", ifNoneMatch)
+        }
+        instanceFollowRedirects = true
+        connectTimeout = 12000
+        readTimeout = 30000
+    }
 
 internal fun hasApkSigningBlockV2OrV3(file: File): Boolean {
     val len = file.length()
@@ -243,19 +249,35 @@ class ReleaseCheck(c: Context, p: WorkerParameters) : CoroutineWorker(c, p) {
             val conf = c.prefs.data.first()
             if (conf[checkApk] == false && !inputData.getBoolean("manual", false))
                 return@withContext Result.success()
+            val ready = File(c.cacheDir, "verified.apk")
             val file = File(c.cacheDir, "update-$id.apk")
             try {
-                val meta =
-                    JSONObject(
-                        fetch("https://api.github.com/repos/$REPO/releases/latest")
-                            .bytes(512000)
-                            .decodeToString()
+                val metaConn =
+                    openGitHubHttps(
+                        "https://api.github.com/repos/$REPO/releases/latest",
+                        ifNoneMatch = conf[releaseEtag],
                     )
+                val code = metaConn.responseCode
+                if (code == HttpURLConnection.HTTP_NOT_MODIFIED) {
+                    metaConn.inputStream?.close()
+                    if (!ready.exists()) {
+                        c.prefs.edit {
+                            it[updateMessage] = "No newer stable release • " + java.time.LocalDate.now()
+                            it.remove(updatePath)
+                            it.remove(updateSha256)
+                        }
+                    }
+                    return@withContext Result.success()
+                }
+                require(code == HttpURLConnection.HTTP_OK) { "GitHub HTTP $code" }
+                val newEtag = metaConn.getHeaderField("ETag")
+                val meta = JSONObject(metaConn.inputStream.bytes(512000).decodeToString())
                 val tag = meta.getString("tag_name")
                 val installed = c.packageManager.getPackageInfo(c.packageName, 0).versionName!!
                 if (!newer(tag, installed)) {
-                    File(c.cacheDir, "verified.apk").delete()
+                    ready.delete()
                     c.prefs.edit {
+                        if (!newEtag.isNullOrBlank()) it[releaseEtag] = newEtag
                         it[updateMessage] = "No newer stable release • " + java.time.LocalDate.now()
                         it.remove(updatePath)
                         it.remove(updateSha256)
@@ -267,29 +289,43 @@ class ReleaseCheck(c: Context, p: WorkerParameters) : CoroutineWorker(c, p) {
                     (0 until assets.length())
                         .map { assets.getJSONObject(it) }
                         .first { it.getString("name") == "AdShield.apk" }
+                val expectedAssetDigest = asset.getString("digest")
+                // Never re-download the multi-megabyte APK if we already cached and verified this exact digest.
+                if (
+                    ready.exists() &&
+                        !conf[updateSha256].isNullOrBlank() &&
+                        "sha256:${conf[updateSha256]}" == expectedAssetDigest
+                ) {
+                    c.prefs.edit {
+                        if (!newEtag.isNullOrBlank()) it[releaseEtag] = newEtag
+                    }
+                    return@withContext Result.success()
+                }
                 val link = asset.getString("browser_download_url")
                 require(link == "https://github.com/$REPO/releases/download/$tag/AdShield.apk")
                 val hash = MessageDigest.getInstance("SHA-256")
-                fetch(link).use { input ->
+                val apkConn = openGitHubHttps(link)
+                require(apkConn.responseCode == HttpURLConnection.HTTP_OK)
+                apkConn.inputStream.use { input ->
                     java.security.DigestInputStream(input, hash).use { stream ->
                         file.outputStream().use { stream.copyBounded(it, 100000000) }
                     }
                 }
                 val hexDigest = hash.digest().joinToString("") { "%02x".format(it) }
-                require("sha256:$hexDigest" == asset.getString("digest"))
+                require("sha256:$hexDigest" == expectedAssetDigest)
                 val version = c.verifyApk(file)
                 require(tag == "v$version")
-                val ready = File(c.cacheDir, "verified.apk")
                 if (ready.exists()) ready.delete()
                 check(file.renameTo(ready))
                 c.prefs.edit {
+                    if (!newEtag.isNullOrBlank()) it[releaseEtag] = newEtag
                     it[updatePath] = ready.name
                     it[updateSha256] = hexDigest
                     it[updateMessage] = "Version $version • signature verified"
                 }
                 Result.success()
             } catch (e: IOException) {
-                val existing = File(c.cacheDir, "verified.apk").exists()
+                val existing = ready.exists()
                 c.prefs.edit {
                     it[updateMessage] = "Couldn’t reach GitHub. Retry later."
                     if (!existing) {
@@ -299,12 +335,12 @@ class ReleaseCheck(c: Context, p: WorkerParameters) : CoroutineWorker(c, p) {
                 }
                 Result.failure()
             } catch (e: Exception) {
-                File(c.cacheDir, "verified.apk").delete()
                 c.prefs.edit {
-                    it[updateMessage] = "Release verification failed. APK rejected."
+                    it[updateMessage] = "Update rejected by verification"
                     it.remove(updatePath)
                     it.remove(updateSha256)
                 }
+                ready.delete()
                 Result.failure()
             } finally {
                 file.delete()

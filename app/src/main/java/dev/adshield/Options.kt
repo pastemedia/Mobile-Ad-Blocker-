@@ -10,6 +10,7 @@ val webAds = booleanPreferencesKey("webAds")
 val phishingGuard = booleanPreferencesKey("phishingGuard")
 val blockRiskyPorts = booleanPreferencesKey("blockRiskyPorts")
 val strictDns = booleanPreferencesKey("strictDns")
+val wifiOnlyUpdates = booleanPreferencesKey("wifiOnlyUpdates")
 val profile = stringPreferencesKey("profile")
 val threats = booleanPreferencesKey("threats")
 val game = booleanPreferencesKey("game")
@@ -23,8 +24,13 @@ val checkApk = booleanPreferencesKey("checkApk")
 val updateMessage = stringPreferencesKey("updateStatus")
 val updatePath = stringPreferencesKey("verified")
 val updateSha256 = stringPreferencesKey("verifiedSha256")
+val releaseEtag = stringPreferencesKey("releaseEtag")
 val modes = listOf("Light", "Balanced", "Aggressive")
 val dnsModes = listOf("System", "DoH", "DoT")
+
+fun feedEtagKey(name: String) = stringPreferencesKey("etag_$name")
+
+fun feedLastModKey(name: String) = stringPreferencesKey("lastmod_$name")
 
 fun Preferences.lists() =
     activeLists(this[profile] ?: "Balanced", this[game] == true, this[threats] != false)
@@ -43,6 +49,7 @@ fun backup(p: Preferences): String =
             put(phishingGuard.name, p[phishingGuard] ?: true)
             put(blockRiskyPorts.name, p[blockRiskyPorts] ?: false)
             put(strictDns.name, p[strictDns] ?: false)
+            put(wifiOnlyUpdates.name, p[wifiOnlyUpdates] ?: true)
             switches.forEach {
                 put(it.name, p[it] ?: (it == threats || it == updates || it == checkApk))
             }
@@ -63,6 +70,8 @@ fun restore(json: String, p: MutablePreferences) {
     p[blockRiskyPorts] =
         if (o.has(blockRiskyPorts.name)) o.get(blockRiskyPorts.name) as Boolean else false
     p[strictDns] = if (o.has(strictDns.name)) o.get(strictDns.name) as Boolean else false
+    p[wifiOnlyUpdates] =
+        if (o.has(wifiOnlyUpdates.name)) o.get(wifiOnlyUpdates.name) as Boolean else true
     switches.forEach { p[it] = o.get(it.name) as Boolean }
     for (key in collections) {
         val a = o.getJSONArray(key.name)
@@ -125,31 +134,41 @@ val lists = mapOf("light" to "light", "normal" to "multi", "pro" to "pro", "thre
 fun Preferences.blockRules() =
     this[denied].orEmpty() + if (this[webAds] != false) webHosts else emptySet()
 
-private var lastLists: Pair<Long, List<String>>? = null
-private var cached = java.lang.ref.WeakReference<Set<String>>(null)
+private data class CachedFeed(val stamp: Long, val ref: java.lang.ref.SoftReference<Set<String>>)
+
+private val feedCache = HashMap<String, CachedFeed>(4)
 
 @Synchronized
-fun Context.cachedLists(key: Pair<Long, List<String>>): Set<String> {
-    if (key == lastLists)
-        cached.get()?.let {
-            return it
+fun Context.cachedFeed(name: String): Set<String> {
+    val f = File(filesDir, "$name.txt")
+    val stamp = if (f.exists()) f.lastModified() else 0L
+    feedCache[name]?.let { hit ->
+        if (hit.stamp == stamp) {
+            hit.ref.get()?.let {
+                return it
+            }
         }
-    return loadLists(key.second).also {
-        lastLists = key
-        cached = java.lang.ref.WeakReference(it)
     }
+    val data = if (f.exists()) runCatching { Filter.parse(f.inputStream()) }.getOrNull() else null
+    val effectiveStamp = if (data != null) stamp else 0L
+    val entries = data ?: Filter.parse(assets.open("$name.txt"))
+    feedCache[name] = CachedFeed(effectiveStamp, java.lang.ref.SoftReference(entries))
+    return entries
 }
 
-private fun Context.loadLists(selected: List<String>): Set<String> {
-    var merged: MutableSet<String>? = null
-    for (name in selected) {
-        val f = File(filesDir, "$name.txt")
-        val data =
-            if (f.exists()) runCatching { Filter.parse(f.inputStream()) }.getOrNull() else null
-        val entries = data ?: Filter.parse(assets.open("$name.txt"))
-        if (selected.size == 1) return entries
-        if (merged == null) merged = (entries as? HashSet<String>) ?: HashSet(entries)
-        else merged.addAll(entries)
+@Synchronized
+fun Context.cachedLists(key: Pair<Long, List<String>>): List<Set<String>> {
+    val selected = key.second
+    val keep = selected.toSet() + "threat"
+    feedCache.keys.retainAll { it in keep }
+    return selected.map { cachedFeed(it) }
+}
+
+@Synchronized
+fun trimFeedCache(keep: Collection<String> = emptyList()) {
+    if (keep.isEmpty()) feedCache.clear()
+    else {
+        val allowedNames = keep.toSet()
+        feedCache.keys.retainAll { it in allowedNames }
     }
-    return merged ?: emptySet()
 }
