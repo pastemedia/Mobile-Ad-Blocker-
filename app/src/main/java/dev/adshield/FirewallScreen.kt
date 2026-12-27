@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.Settings
+import android.widget.Toast
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -39,6 +40,17 @@ fun FirewallScreen(p: Preferences, startVpn: () -> Unit) {
     var sortByHits by rememberSaveable { mutableStateOf(false) }
     var showSystem by rememberSaveable { mutableStateOf(false) }
     var confirmClear by remember { mutableStateOf(false) }
+
+    fun remindIfVpnOff() {
+        if (!vpnState.running()) {
+            Toast.makeText(
+                    c,
+                    "Rule saved — tap 'Start VPN firewall' to enforce now.",
+                    Toast.LENGTH_SHORT,
+                )
+                .show()
+        }
+    }
 
     val apps by
         produceState<List<FirewallAppEntry>?>(null) {
@@ -85,6 +97,12 @@ fun FirewallScreen(p: Preferences, startVpn: () -> Unit) {
     val excludedSet = p[exclusions].orEmpty()
     val firewallPkgs = wifiBlocked + dataBlocked
     val modifiedPkgs = firewallPkgs + excludedSet
+
+    val blockedChipColors =
+        FilterChipDefaults.filterChipColors(
+            selectedContainerColor = MaterialTheme.colorScheme.errorContainer,
+            selectedLabelColor = MaterialTheme.colorScheme.onErrorContainer,
+        )
 
     if (confirmClear) {
         AlertDialog(
@@ -177,10 +195,12 @@ fun FirewallScreen(p: Preferences, startVpn: () -> Unit) {
                 HorizontalDivider()
                 SwitchLine("Block exploit & lateral ports", p[blockRiskyPorts] == true) { on ->
                     c.save { it[blockRiskyPorts] = on }
+                    if (on) remindIfVpnOff()
                 }
                 Hint("Drops Telnet (23), RPC/NetBIOS (135–139), SMB (445), and wireless ADB (5555).")
                 SwitchLine("Strict DNS (block port 53/853 & DoH IPs)", p[strictDns] == true) { on ->
                     c.save { it[strictDns] = on }
+                    if (on) remindIfVpnOff()
                 }
                 Hint(
                     "Drops external port 53, DoT port 853, and known public DoH/DoQ resolver IPs on port 443 so apps fall back to AdShield’s DNS."
@@ -237,7 +257,17 @@ fun FirewallScreen(p: Preferences, startVpn: () -> Unit) {
         }
 
         if (apps == null) {
-            item { CircularProgressIndicator() }
+            item {
+                Row(
+                    Modifier.fillMaxWidth().padding(vertical = 24.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.5.dp)
+                    Spacer(Modifier.width(12.dp))
+                    Hint("Loading installed apps…")
+                }
+            }
         } else if (results.isEmpty()) {
             item { Hint("No matching apps") }
         } else {
@@ -277,28 +307,39 @@ fun FirewallScreen(p: Preferences, startVpn: () -> Unit) {
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         FilterChip(
-                            wifiAllowed,
-                            {
+                            selected = true,
+                            onClick = {
+                                val addingBlock = wifiAllowed
                                 c.save {
                                     val set = it[noWifi].orEmpty()
                                     it[noWifi] = if (pkg in set) set - pkg else set + pkg
                                 }
+                                if (addingBlock) remindIfVpnOff()
                             },
-                            { Text(if (wifiAllowed) "Wi-Fi on" else "Wi-Fi blocked") },
+                            label = { Text(if (wifiAllowed) "Wi-Fi on" else "Wi-Fi blocked") },
+                            colors =
+                                if (wifiAllowed) FilterChipDefaults.filterChipColors()
+                                else blockedChipColors,
                         )
                         FilterChip(
-                            mobileAllowed,
-                            {
+                            selected = true,
+                            onClick = {
+                                val addingBlock = mobileAllowed
                                 c.save {
                                     val set = it[noData].orEmpty()
                                     it[noData] = if (pkg in set) set - pkg else set + pkg
                                 }
+                                if (addingBlock) remindIfVpnOff()
                             },
-                            { Text(if (mobileAllowed) "Mobile on" else "Mobile blocked") },
+                            label = { Text(if (mobileAllowed) "Mobile on" else "Mobile blocked") },
+                            colors =
+                                if (mobileAllowed) FilterChipDefaults.filterChipColors()
+                                else blockedChipColors,
                         )
                         FilterChip(
-                            completelyBlocked,
-                            {
+                            selected = completelyBlocked,
+                            onClick = {
+                                val addingBlock = !completelyBlocked
                                 c.save {
                                     if (completelyBlocked) {
                                         it[noWifi] = it[noWifi].orEmpty() - pkg
@@ -308,18 +349,20 @@ fun FirewallScreen(p: Preferences, startVpn: () -> Unit) {
                                         it[noData] = it[noData].orEmpty() + pkg
                                     }
                                 }
+                                if (addingBlock) remindIfVpnOff()
                             },
-                            { Text(if (completelyBlocked) "All blocked" else "Block all") },
+                            label = { Text(if (completelyBlocked) "All blocked" else "Block all") },
+                            colors = blockedChipColors,
                         )
                         FilterChip(
-                            dnsFiltered,
-                            {
+                            selected = dnsFiltered,
+                            onClick = {
                                 c.save {
                                     val set = it[exclusions].orEmpty()
                                     it[exclusions] = if (pkg in set) set - pkg else set + pkg
                                 }
                             },
-                            { Text(if (dnsFiltered) "DNS filter on" else "DNS excluded") },
+                            label = { Text(if (dnsFiltered) "DNS filter on" else "DNS excluded") },
                         )
                     }
                     Spacer(Modifier.height(6.dp))

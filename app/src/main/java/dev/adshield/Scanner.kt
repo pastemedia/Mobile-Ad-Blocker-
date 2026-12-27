@@ -279,7 +279,7 @@ fun scanFile(file: File, displayName: String = file.name, threatFilter: Filter? 
     val (baseFormat, headerOffset) = detectHeaderFormat(head, headLen)
     val trailingZip = hasTrailingZipCentralDir(file)
     val isPolyglotZip = trailingZip && baseFormat != "ZIP/APK"
-    val format = if (isPolyglotZip) "POLYGLOT($baseFormat+ZIP)" else baseFormat
+    var format = if (isPolyglotZip) "POLYGLOT($baseFormat+ZIP)" else baseFormat
     val headSample = String(head, 0, headLen, Charsets.ISO_8859_1)
 
     if (sha256 == EICAR_SHA256 || headSample.contains(eicarToken)) {
@@ -337,7 +337,16 @@ fun scanFile(file: File, displayName: String = file.name, threatFilter: Filter? 
     }
 
     if ("ZIP/APK" in effectiveFormats) {
-        inspectZipOrApk(file, ext, size, threatFilter, high, medium, seenUrls)
+        val isApkPayload = inspectZipOrApk(file, ext, size, threatFilter, high, medium, seenUrls)
+        if (!isPolyglotZip) {
+            val officeExtensions = setOf("docx", "xlsx", "pptx", "odt", "ods", "odp", "epub")
+            format =
+                when {
+                    isApkPayload || ext in setOf("apk", "xapk", "apks", "aab") -> "APK"
+                    ext in officeExtensions -> "DOCUMENT (ZIP)"
+                    else -> "ZIP"
+                }
+        }
     } else if (baseFormat == "SCRIPT") {
         medium.add("Executable shell/interpreter script header ('#!').")
         if (
@@ -415,7 +424,7 @@ private fun inspectZipOrApk(
     high: MutableList<String>,
     medium: MutableList<String>,
     seenUrls: MutableSet<String>,
-) {
+): Boolean {
     val officeExtensions = setOf("docx", "xlsx", "pptx", "odt", "ods", "odp", "epub")
     val centralNames = LinkedHashSet<String>()
     val localNames = HashSet<String>()
@@ -467,7 +476,7 @@ private fun inspectZipOrApk(
                         lower.endsWith(".xml") ||
                         lower.endsWith(".js") ||
                         lower.endsWith(".sh")
-                var foundDexLoader = false
+                var foundInMemoryDex = false
                 var foundSu = false
                 zf.getInputStream(entry).buffered().use { eis ->
                     if (inspectTokens) {
@@ -482,13 +491,12 @@ private fun inspectZipOrApk(
                             ) { window ->
                                 if (lower.endsWith(".dex")) {
                                     if (
-                                        !foundDexLoader &&
-                                            (window.contains("InMemoryDexClassLoader") ||
-                                                window.contains("DexClassLoader"))
+                                        !foundInMemoryDex &&
+                                            window.contains("InMemoryDexClassLoader")
                                     ) {
-                                        foundDexLoader = true
+                                        foundInMemoryDex = true
                                         medium.add(
-                                            "APK bytecode uses dynamic DEX code loading (DexClassLoader)."
+                                            "APK bytecode uses in-memory dynamic DEX loading (InMemoryDexClassLoader)."
                                         )
                                     }
                                     if (
@@ -576,16 +584,20 @@ private fun inspectZipOrApk(
             medium.add("Installable Android APK package — review permissions and signer before opening.")
         }
     }
+    return hasManifest || hasDex
 }
 
+// Curated app store installers only — never include manual APK sideloaders (com.google.android.packageinstaller / com.android.packageinstaller).
 private val trustedInstallers =
     setOf(
         "com.android.vending",
-        "com.google.android.packageinstaller",
         "com.sec.android.app.samsungapps",
         "org.fdroid.fdroid",
         "com.aurora.store",
     )
+
+internal fun isTrustedStoreInstaller(installerPackage: String?): Boolean =
+    installerPackage != null && installerPackage in trustedInstallers
 
 @SuppressLint("QueryPermissionsNeeded")
 fun scanInstalledApps(

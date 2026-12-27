@@ -379,6 +379,37 @@ fun assessPhishing(rawInput: String, threatFilter: Filter? = null): PhishingAsse
     return PhishingAssessment(rawInput, withScheme, asciiHost, level, allReasons)
 }
 
+/**
+ * Analyzes pasted or shared text (single URL, domain, or multi-link SMS/chat message).
+ * Returns assessments sorted highest-risk first, or an empty list when multi-word prose contains no links.
+ */
+fun analyzeTextForPhishing(rawText: String, threatFilter: Filter? = null): List<PhishingAssessment> {
+    val trimmed = rawText.trim()
+    if (trimmed.isEmpty()) return emptyList()
+    val extracted = extractUrls(trimmed)
+    val targets =
+        when {
+            extracted.isNotEmpty() -> extracted
+            trimmed.any { it.isWhitespace() } -> return emptyList()
+            else -> listOf(trimmed)
+        }
+    return targets
+        .map { assessPhishing(it, threatFilter) }
+        .sortedWith(
+            compareByDescending<PhishingAssessment> { it.level.ordinal }
+                .thenByDescending { it.reasons.size }
+        )
+}
+
+internal fun parseDomPhishingTitleSignal(title: String?): String? {
+    if (title.isNullOrBlank()) return null
+    val match =
+        Regex("""^\[AdShield:\s*Caution\s*-\s*(password|payment|otp)\s+prompt\]""")
+            .find(title)
+            ?: return null
+    return match.groupValues[1]
+}
+
 // Checks immediate DOM and observes asynchronous SPA password/card/OTP form mounts for 5 seconds.
 const val phishingDomProbeJs =
     """(function(){

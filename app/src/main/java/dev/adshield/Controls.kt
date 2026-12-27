@@ -80,8 +80,10 @@ fun ProtectionControls(p: Preferences) {
                 "Light uses HaGeZi Light, Balanced uses Normal and Aggressive uses Pro. Stricter lists may interrupt apps."
             )
         }
-        SwitchLine("Malware & phishing", p[threats] == true) { v -> c.save { it[threats] = v } }
-        Hint("Adds HaGeZi Threat Intelligence Mini.")
+        SwitchLine("Malware & phishing DNS feed", p[threats] != false) { v ->
+            c.save { it[threats] = v }
+        }
+        Hint("Includes HaGeZi Threat Intelligence Mini in VPN DNS filtering.")
     }
     Panel {
         Title("DNS resolver")

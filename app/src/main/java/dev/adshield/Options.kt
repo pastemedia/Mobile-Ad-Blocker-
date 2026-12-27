@@ -27,7 +27,7 @@ val modes = listOf("Light", "Balanced", "Aggressive")
 val dnsModes = listOf("System", "DoH", "DoT")
 
 fun Preferences.lists() =
-    activeLists(this[profile] ?: "Balanced", this[game] == true, this[threats] == true)
+    activeLists(this[profile] ?: "Balanced", this[game] == true, this[threats] != false)
 
 fun Preferences.inHours() =
     this[scheduleOn] != true || inWindow(this[startAt] ?: 480, this[stopAt] ?: 1320, minuteNow())
@@ -43,7 +43,9 @@ fun backup(p: Preferences): String =
             put(phishingGuard.name, p[phishingGuard] ?: true)
             put(blockRiskyPorts.name, p[blockRiskyPorts] ?: false)
             put(strictDns.name, p[strictDns] ?: false)
-            switches.forEach { put(it.name, p[it] ?: (it == updates || it == checkApk)) }
+            switches.forEach {
+                put(it.name, p[it] ?: (it == threats || it == updates || it == checkApk))
+            }
             collections.forEach { put(it.name, JSONArray(p[it].orEmpty().sorted())) }
             put(profile.name, p[profile] ?: "Balanced")
             put(resolver.name, p[resolver] ?: "System")
@@ -95,7 +97,7 @@ fun summarizeBackupChanges(json: String, current: Preferences): List<String> {
         if (preview[phishingGuard] == false) {
             add("WARNING: Turns OFF heuristic anti-phishing protection in Browse.")
         }
-        if (current[threats] == true && preview[threats] == false) {
+        if (current[threats] != false && preview[threats] == false) {
             add("WARNING: Turns OFF HaGeZi Threat Intelligence DNS feed.")
         }
         val newAllowed = preview[allowed].orEmpty() - current[allowed].orEmpty()

@@ -56,6 +56,7 @@ data class SandboxEntry(
     val detectedFormat: String,
     val findings: List<String>,
     val releasedPath: String? = null,
+    val releasedUri: String? = null,
 ) {
     val canReleaseSafely: Boolean
         get() = state == SandboxState.Verified
@@ -77,6 +78,112 @@ fun sanitizeReleaseName(raw: String): String {
     return stripped.takeIf { it.isNotBlank() }?.take(160) ?: "download.bin"
 }
 
+internal fun parseDispositionFileName(disposition: String?): String? {
+    if (disposition.isNullOrBlank()) return null
+    val utf8Match =
+        Regex("""filename\*\s*=\s*UTF-8''([^;\r\n]+)""", RegexOption.IGNORE_CASE)
+            .find(disposition)
+    if (utf8Match != null) {
+        val decoded =
+            runCatching { java.net.URLDecoder.decode(utf8Match.groupValues[1].trim('"', ' '), "UTF-8") }
+                .getOrNull()
+        if (!decoded.isNullOrBlank()) return sanitizeReleaseName(decoded)
+    }
+    val plainMatch =
+        Regex("""filename\s*=\s*(?:"([^"]+)"|([^;\s]+))""", RegexOption.IGNORE_CASE)
+            .find(disposition)
+    if (plainMatch != null) {
+        val candidate =
+            plainMatch.groupValues[1].ifBlank { plainMatch.groupValues[2] }.trim('"', '\'', ' ')
+        if (candidate.isNotBlank()) return sanitizeReleaseName(candidate)
+    }
+    return null
+}
+
+internal fun isUnexpectedHtmlForBinaryTarget(
+    fileName: String,
+    requestedMime: String,
+    responseMime: String,
+    headBytes: ByteArray,
+    headLen: Int,
+): Boolean {
+    val ext = fileName.trim().lowercase().substringAfterLast('.', "")
+    val expectedBinaryExts =
+        setOf(
+            "pdf",
+            "apk",
+            "xapk",
+            "apks",
+            "aab",
+            "zip",
+            "rar",
+            "7z",
+            "tar",
+            "gz",
+            "docx",
+            "xlsx",
+            "pptx",
+            "odt",
+            "epub",
+            "png",
+            "jpg",
+            "jpeg",
+            "webp",
+            "gif",
+            "mp3",
+            "mp4",
+            "dmg",
+            "exe",
+            "msi",
+        )
+    val expectedBinaryMime =
+        requestedMime.lowercase().let {
+            it.startsWith("application/pdf") ||
+                it.startsWith("application/zip") ||
+                it.startsWith("application/vnd.android.package-archive") ||
+                it.startsWith("application/vnd.openxmlformats") ||
+                it.startsWith("image/") ||
+                it.startsWith("audio/") ||
+                it.startsWith("video/")
+        }
+    if (ext !in expectedBinaryExts && !expectedBinaryMime) return false
+    val normResp = responseMime.substringBefore(';').trim().lowercase()
+    if (normResp == "text/html" || normResp == "application/xhtml+xml") return true
+    if (headLen > 0) {
+        val prefix =
+            String(headBytes, 0, minOf(headLen, 512), Charsets.ISO_8859_1).trimStart().lowercase()
+        if (prefix.startsWith("<!doctype html") || prefix.startsWith("<html")) return true
+    }
+    return false
+}
+
+internal fun shouldForwardFirstPartyCookies(initialHost: String, hopHost: String): Boolean =
+    initialHost.isNotBlank() && hopHost.isNotBlank() && initialHost.equals(hopHost, ignoreCase = true)
+
+internal fun describeTransferFailure(e: Throwable): String {
+    val msg = e.message.orEmpty()
+    return when {
+        msg.contains("Response too large", ignoreCase = true) ->
+            "File exceeds the 150 MB scan limit."
+        msg.startsWith("HTTP ") ->
+            "Server returned $msg (the link may require login or is unavailable)."
+        e is java.net.UnknownHostException || msg.contains("Unresolvable host", ignoreCase = true) ->
+            "Could not resolve website address (check connection or domain)."
+        e is java.net.SocketTimeoutException ->
+            "Connection timed out while transferring file."
+        e is javax.net.ssl.SSLException ->
+            "HTTPS/TLS certificate check failed."
+        msg.contains("private or local", ignoreCase = true) ->
+            "Blocked transfer targeting a private or local network address."
+        msg.contains("Too many redirects", ignoreCase = true) ->
+            "Blocked download exceeding 5 redirect hops."
+        msg.contains("Refusing internal", ignoreCase = true) ||
+            msg.contains("Only regular files", ignoreCase = true) ->
+            "Blocked unsafe file descriptor."
+        else -> "Transfer could not be completed (${msg.ifBlank { e.javaClass.simpleName }})."
+    }
+}
+
 fun formatBytes(bytes: Long): String =
     when {
         bytes <= 0L -> "0 B"
@@ -86,9 +193,13 @@ fun formatBytes(bytes: Long): String =
         else -> "%.2f GB".format(Locale.US, bytes / (1024.0 * 1024.0 * 1024.0))
     }
 
+internal fun isPermittedExternalStat(fdUid: Int, appUid: Int, isReg: Boolean, isFifo: Boolean): Boolean =
+    fdUid != appUid && (isReg || isFifo)
+
 /**
  * Prevents confused-deputy exfiltration of AdShield's own /data/data/dev.adshield files
- * via file:// URIs or symlinked ContentProvider ParcelFileDescriptors, and rejects non-regular FIFOs.
+ * via file:// URIs or symlinked ContentProvider ParcelFileDescriptors while permitting
+ * regular local files and external cloud SAF pipe streams (Google Drive / OneDrive).
  */
 fun openExternalContentStream(context: Context, uri: Uri): InputStream {
     require(uri.scheme == "content") { "Only content:// URIs are permitted" }
@@ -102,8 +213,15 @@ fun openExternalContentStream(context: Context, uri: Uri): InputStream {
         require(st.st_uid != Process.myUid()) {
             "Refusing internal application file descriptor"
         }
-        require(OsConstants.S_ISREG(st.st_mode)) {
-            "Only regular files can be imported"
+        require(
+            isPermittedExternalStat(
+                fdUid = st.st_uid,
+                appUid = Process.myUid(),
+                isReg = OsConstants.S_ISREG(st.st_mode),
+                isFifo = OsConstants.S_ISFIFO(st.st_mode),
+            )
+        ) {
+            "Only regular files or external cloud streams can be imported"
         }
         ok = true
         return ParcelFileDescriptor.AutoCloseInputStream(pfd)
@@ -177,6 +295,7 @@ object SandboxStore {
                                 findings =
                                     (0 until findingsJson.length()).map { findingsJson.getString(it) },
                                 releasedPath = o.optString("releasedPath", "").takeIf { it.isNotEmpty() },
+                                releasedUri = o.optString("releasedUri", "").takeIf { it.isNotEmpty() },
                             )
                         }
                     }
@@ -203,6 +322,7 @@ object SandboxStore {
                     put("detectedFormat", e.detectedFormat)
                     put("findings", JSONArray(e.findings))
                     if (e.releasedPath != null) put("releasedPath", e.releasedPath)
+                    if (e.releasedUri != null) put("releasedUri", e.releasedUri)
                 }
             )
         }
@@ -247,6 +367,9 @@ object SandboxStore {
         url: String,
         suggestedName: String?,
         mimeType: String?,
+        initialCookie: String? = null,
+        userAgent: String? = null,
+        referer: String? = null,
     ): SandboxEntry =
         withContext(Dispatchers.IO) {
             val appCtx = context.applicationContext
@@ -296,6 +419,7 @@ object SandboxStore {
                 return@withContext rejected
             }
 
+            val initialHost = runCatching { URI(url).host?.lowercase() }.getOrNull().orEmpty()
             val initial =
                 SandboxEntry(
                     id = id,
@@ -319,6 +443,8 @@ object SandboxStore {
             try {
                 var currentUrl = url
                 var downloaded = false
+                var resolvedName = fallbackName
+                var responseContentType = ""
                 for (hop in 0..5) {
                     if (!safeWebUrl(currentUrl)) {
                         qFile.delete()
@@ -358,7 +484,18 @@ object SandboxStore {
                         conn.connectTimeout = 12000
                         conn.readTimeout = 25000
                         conn.instanceFollowRedirects = false
-                        conn.setRequestProperty("User-Agent", "AdShield-Sandbox")
+                        conn.setRequestProperty(
+                            "User-Agent",
+                            userAgent?.takeIf { it.isNotBlank() } ?: "AdShield-Sandbox",
+                        )
+                        if (shouldForwardFirstPartyCookies(initialHost, hopHost)) {
+                            if (!initialCookie.isNullOrBlank()) {
+                                conn.setRequestProperty("Cookie", initialCookie)
+                            }
+                            if (!referer.isNullOrBlank() && safeWebUrl(referer)) {
+                                conn.setRequestProperty("Referer", referer)
+                            }
+                        }
                         val code = conn.responseCode
                         if (code in setOf(301, 302, 303, 307, 308)) {
                             require(hop < 5) { "Too many redirects" }
@@ -370,6 +507,10 @@ object SandboxStore {
                             continue
                         }
                         require(code in 200..299) { "HTTP $code" }
+                        responseContentType = conn.contentType.orEmpty()
+                        parseDispositionFileName(conn.getHeaderField("Content-Disposition"))?.let {
+                            resolvedName = it
+                        }
                         conn.inputStream.use { input ->
                             qFile.outputStream().use { out ->
                                 input.copyBounded(out, 150_000_000)
@@ -383,29 +524,66 @@ object SandboxStore {
                 }
                 check(downloaded) { "Download did not complete" }
 
+                val headBuf = ByteArray(512)
+                val headRead =
+                    qFile.inputStream().use { ins -> ins.read(headBuf).coerceAtLeast(0) }
+                val unexpectedHtml =
+                    isUnexpectedHtmlForBinaryTarget(
+                        fileName = resolvedName,
+                        requestedMime = mime,
+                        responseMime = responseContentType,
+                        headBytes = headBuf,
+                        headLen = headRead,
+                    )
+
                 upsert(
                     appCtx,
-                    initial.copy(sizeBytes = qFile.length(), state = SandboxState.Scanning),
+                    initial.copy(
+                        originalName = resolvedName,
+                        sizeBytes = qFile.length(),
+                        state = SandboxState.Scanning,
+                    ),
                 )
-                val report = scanFile(qFile, fallbackName, threatFilter)
+                val report = scanFile(qFile, resolvedName, threatFilter)
                 val urlReasons = hopChecks.flatMap { it.reasons }
+                val htmlWarning =
+                    if (unexpectedHtml)
+                        listOf(
+                            "Website returned an HTML web page instead of '$resolvedName' (a login session or confirmation step may be required)."
+                        )
+                    else emptyList()
                 val worstUrlLevel =
                     hopChecks.maxOfOrNull { it.level } ?: RiskLevel.Clean
-                val mergedFindings = (urlReasons + report.findings).distinct()
-                val finalLevel = maxOf(worstUrlLevel, report.level)
+                val mergedFindings = (htmlWarning + urlReasons + report.findings).distinct()
+                val finalLevel =
+                    maxOf(
+                        worstUrlLevel,
+                        maxOf(
+                            report.level,
+                            if (unexpectedHtml) RiskLevel.Medium else RiskLevel.Clean,
+                        ),
+                    )
                 val finalState =
                     when (finalLevel) {
                         RiskLevel.High -> SandboxState.Blocked
                         RiskLevel.Medium -> SandboxState.Review
                         RiskLevel.Clean -> SandboxState.Verified
                     }
+                val finalMime =
+                    responseContentType
+                        .substringBefore(';')
+                        .trim()
+                        .takeIf { it.isNotBlank() && !unexpectedHtml }
+                        ?: mime
                 val completed =
                     initial.copy(
+                        originalName = resolvedName,
+                        mimeType = finalMime,
                         sizeBytes = report.sizeBytes,
                         state = finalState,
                         level = finalLevel,
                         sha256 = report.sha256,
-                        detectedFormat = report.detectedFormat,
+                        detectedFormat = if (unexpectedHtml && report.detectedFormat == "DATA") "HTML" else report.detectedFormat,
                         findings = mergedFindings,
                     )
                 upsert(appCtx, completed)
@@ -415,10 +593,7 @@ object SandboxStore {
                 val failed =
                     initial.copy(
                         state = SandboxState.Failed,
-                        findings =
-                            listOf(
-                                "Download rejected or failed (private IP, redirect limit, network error, or >150 MB)."
-                            ),
+                        findings = listOf(describeTransferFailure(e)),
                     )
                 upsert(appCtx, failed)
                 failed
@@ -527,10 +702,7 @@ object SandboxStore {
                 val failed =
                     staging.copy(
                         state = SandboxState.Failed,
-                        findings =
-                            listOf(
-                                "Blocked unsafe file descriptor or file exceeded 150 MB sandbox cap."
-                            ),
+                        findings = listOf(describeTransferFailure(e)),
                     )
                 upsert(appCtx, failed)
                 failed
@@ -627,7 +799,14 @@ object SandboxStore {
 
             qFile.delete()
             val location = "Downloads/AdShield/$cleanName"
-            upsert(appCtx, entry.copy(state = SandboxState.Released, releasedPath = location))
+            upsert(
+                appCtx,
+                entry.copy(
+                    state = SandboxState.Released,
+                    releasedPath = location,
+                    releasedUri = destUri.toString(),
+                ),
+            )
             location
         }
 
@@ -659,6 +838,7 @@ object SandboxStore {
                 entry.copy(
                     state = SandboxState.Released,
                     releasedPath = sanitizeReleaseName(entry.originalName),
+                    releasedUri = targetUri.toString(),
                 ),
             )
         }
@@ -919,7 +1099,13 @@ suspend fun cleanAppCaches(context: Context, selectedKeys: Set<String>): Long {
     return freed
 }
 
-suspend fun scanFolderForSafeJunk(context: Context, treeUri: Uri): List<FolderJunkItem> =
+data class FolderJunkScanResult(
+    val items: List<FolderJunkItem>,
+    val scannedCount: Int,
+    val capReached: Boolean,
+)
+
+suspend fun scanFolderForSafeJunk(context: Context, treeUri: Uri): FolderJunkScanResult =
     withContext(Dispatchers.IO) {
         val resolver = context.contentResolver
         val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
@@ -927,6 +1113,7 @@ suspend fun scanFolderForSafeJunk(context: Context, treeUri: Uri): List<FolderJu
         val queue = ArrayDeque<Pair<String, Int>>()
         queue.add(rootDocId to 0)
         var scannedCount = 0
+        var hitCap = false
         val now = System.currentTimeMillis()
 
         val projection =
@@ -943,7 +1130,11 @@ suspend fun scanFolderForSafeJunk(context: Context, treeUri: Uri): List<FolderJu
             val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
             runCatching {
                 resolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
-                    while (cursor.moveToNext() && scannedCount < 1500) {
+                    while (cursor.moveToNext()) {
+                        if (scannedCount >= 1500 || found.size >= 200) {
+                            hitCap = true
+                            break
+                        }
                         scannedCount++
                         val childId = cursor.getString(0) ?: continue
                         val name = cursor.getString(1) ?: continue
@@ -975,7 +1166,12 @@ suspend fun scanFolderForSafeJunk(context: Context, treeUri: Uri): List<FolderJu
                 }
             }
         }
-        found.sortedByDescending { it.sizeBytes }
+        if (queue.isNotEmpty() && (scannedCount >= 1500 || found.size >= 200)) hitCap = true
+        FolderJunkScanResult(
+            items = found.sortedByDescending { it.sizeBytes },
+            scannedCount = scannedCount,
+            capReached = hitCap,
+        )
     }
 
 suspend fun deleteSelectedFolderJunk(context: Context, items: List<FolderJunkItem>): Pair<Int, Long> =

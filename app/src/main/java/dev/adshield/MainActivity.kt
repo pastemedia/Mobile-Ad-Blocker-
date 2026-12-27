@@ -31,6 +31,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
 import androidx.datastore.preferences.core.*
 import androidx.work.*
@@ -110,7 +111,6 @@ class MainActivity : ComponentActivity() {
             intent.removeExtra("openSection")
         }
         if (intent.action == Intent.ACTION_SEND) {
-            val type = intent.type.orEmpty()
             val streamUri =
                 if (Build.VERSION.SDK_INT >= 33)
                     intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
@@ -131,8 +131,22 @@ class MainActivity : ComponentActivity() {
                 requestedSecuritySection = 0
                 Toast.makeText(this, "Quarantining shared file in Sandbox…", Toast.LENGTH_SHORT)
                     .show()
-                appScope.launch { SandboxStore.importUriToSandbox(applicationContext, streamUri) }
-            } else if (!text.isNullOrBlank() && type.startsWith("text/")) {
+                val appCtx = applicationContext
+                appScope.launch {
+                    val result = SandboxStore.importUriToSandbox(appCtx, streamUri)
+                    withContext(Dispatchers.Main) {
+                        val summary =
+                            when (result.state) {
+                                SandboxState.Verified -> "Scan clean • Ready to release"
+                                SandboxState.Review -> "Caution • Review warnings in Sandbox"
+                                SandboxState.Blocked -> "Threat blocked in Sandbox!"
+                                else ->
+                                    result.findings.firstOrNull() ?: "Sandbox scan could not complete"
+                            }
+                        Toast.makeText(appCtx, summary, Toast.LENGTH_LONG).show()
+                    }
+                }
+            } else if (!text.isNullOrBlank()) {
                 requestedTab = 2
                 requestedSecuritySection = 2
                 sharedTextPayload = text
@@ -183,7 +197,15 @@ class MainActivity : ComponentActivity() {
                                             else -> Icon(Icons.Default.Settings, null)
                                         }
                                     },
-                                    label = { Text(label, maxLines = 1) },
+                                    label = {
+                                        Text(
+                                            label,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis,
+                                            fontSize = 11.sp,
+                                        )
+                                    },
                                 )
                             }
                         }
@@ -221,6 +243,7 @@ class MainActivity : ComponentActivity() {
                             2 ->
                                 SecurityScreen(
                                     p = conf,
+                                    startVpn = ::requestVpnWithPermission,
                                     requestedSection = requestedSecuritySection,
                                     sharedQuery = sharedTextPayload,
                                     onConsumeRequest = {

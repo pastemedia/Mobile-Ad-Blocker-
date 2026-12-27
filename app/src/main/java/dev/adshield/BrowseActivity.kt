@@ -506,12 +506,22 @@ class BrowseActivity : ComponentActivity() {
                 displayZoomControls = false
             }
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
-            setDownloadListener { url, _, contentDisposition, mimeType, _ ->
+            setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
+                if (
+                    url.startsWith("blob:", ignoreCase = true) ||
+                        url.startsWith("data:", ignoreCase = true)
+                ) {
+                    notice =
+                        "Browser-generated (blob:/data:) downloads cannot be fetched separately into Sandbox."
+                    return@setDownloadListener
+                }
                 if (!safeWebUrl(url)) {
-                    notice = "Blocked non-HTTPS file download."
+                    notice = "Blocked non-HTTPS or local-network file download."
                     return@setDownloadListener
                 }
                 val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
+                val cookie = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
+                val currentReferer = this.url?.takeIf { safeWebUrl(it) }
                 sandboxBanner = "Quarantined '$fileName' — scanning in Sandbox…"
                 Toast.makeText(
                         this@BrowseActivity,
@@ -522,10 +532,13 @@ class BrowseActivity : ComponentActivity() {
                 appScope.launch {
                     val result =
                         SandboxStore.downloadToSandbox(
-                            applicationContext,
-                            url,
-                            fileName,
-                            mimeType,
+                            context = applicationContext,
+                            url = url,
+                            suggestedName = fileName,
+                            mimeType = mimeType,
+                            initialCookie = cookie,
+                            userAgent = userAgent,
+                            referer = currentReferer,
                         )
                     withContext(Dispatchers.Main) {
                         sandboxBanner =
@@ -536,12 +549,32 @@ class BrowseActivity : ComponentActivity() {
                                     "'${result.originalName}' needs review in Sandbox before release"
                                 SandboxState.Blocked ->
                                     "Threat blocked in '${result.originalName}' • Quarantined!"
-                                else -> "Download '${result.originalName}' could not be completed"
+                                else ->
+                                    result.findings.firstOrNull()
+                                        ?: "Download '${result.originalName}' could not be completed"
                             }
                     }
                 }
             }
-            webChromeClient = WebChromeClient()
+            webChromeClient =
+                object : WebChromeClient() {
+                    override fun onReceivedTitle(view: WebView, title: String?) {
+                        super.onReceivedTitle(view, title)
+                        val warningKind = parseDomPhishingTitleSignal(title)
+                        if (phishingGuardOn && warningKind != null) {
+                            val currentUrl = view.url.orEmpty()
+                            val host = android.net.Uri.parse(currentUrl).host.orEmpty()
+                            if (
+                                safeWebUrl(currentUrl) &&
+                                    assessPhishing(currentUrl, threatFilters.value).level ==
+                                        RiskLevel.Medium
+                            ) {
+                                notice =
+                                    "Phishing caution: Suspicious domain '$host' is requesting $warningKind details."
+                            }
+                        }
+                    }
+                }
             webViewClient =
                 object : WebViewClient() {
                     override fun shouldOverrideUrlLoading(

@@ -249,4 +249,168 @@ class SecurityTest {
             tmp.delete()
         }
     }
+
+    @Test
+    fun cloudSafPipePermittedWhileSelfUidAndDeviceNodesBlocked() {
+        val myUid = 10234
+        val driveUid = 10150
+        // Regular local file from external provider -> allowed
+        assertTrue(isPermittedExternalStat(driveUid, myUid, isReg = true, isFifo = false))
+        // Google Drive / cloud SAF pipe stream -> allowed (UT-01)
+        assertTrue(isPermittedExternalStat(driveUid, myUid, isReg = false, isFifo = true))
+        // Confused-deputy internal AdShield file or pipe -> strictly blocked (SEC-01)
+        assertFalse(isPermittedExternalStat(myUid, myUid, isReg = true, isFifo = false))
+        assertFalse(isPermittedExternalStat(myUid, myUid, isReg = false, isFifo = true))
+        // External directory / socket / char device -> blocked
+        assertFalse(isPermittedExternalStat(driveUid, myUid, isReg = false, isFifo = false))
+
+        assertTrue(
+            describeTransferFailure(IllegalStateException("Response too large"))
+                .contains("150 MB")
+        )
+        assertTrue(
+            describeTransferFailure(IllegalArgumentException("HTTP 401"))
+                .contains("HTTP 401")
+        )
+    }
+
+    @Test
+    fun authenticatedDownloadsScopeCookiesAndFlagUnexpectedLoginHtml() {
+        assertTrue(shouldForwardFirstPartyCookies("portal.example.com", "PORTAL.example.com"))
+        assertFalse(shouldForwardFirstPartyCookies("portal.example.com", "cdn.otherdomain.net"))
+        assertFalse(shouldForwardFirstPartyCookies("", "portal.example.com"))
+
+        assertEquals(
+            "Statement_Q4.pdf",
+            parseDispositionFileName("""attachment; filename="Statement_Q4.pdf""""),
+        )
+        assertEquals(
+            "Report 2026.pdf",
+            parseDispositionFileName("attachment; filename*=UTF-8''Report%202026.pdf"),
+        )
+        assertEquals(
+            "evil.apk",
+            parseDispositionFileName("""attachment; filename="../../evil.apk""""),
+        )
+
+        val loginHtml = "<!DOCTYPE html><html><body>Please sign in</body></html>".encodeToByteArray()
+        assertTrue(
+            isUnexpectedHtmlForBinaryTarget(
+                fileName = "statement.pdf",
+                requestedMime = "application/pdf",
+                responseMime = "text/html; charset=utf-8",
+                headBytes = loginHtml,
+                headLen = loginHtml.size,
+            )
+        )
+        val realPdf = "%PDF-1.7\n1 0 obj".encodeToByteArray()
+        assertFalse(
+            isUnexpectedHtmlForBinaryTarget(
+                fileName = "statement.pdf",
+                requestedMime = "application/pdf",
+                responseMime = "application/pdf",
+                headBytes = realPdf,
+                headLen = realPdf.size,
+            )
+        )
+        assertFalse(
+            isUnexpectedHtmlForBinaryTarget(
+                fileName = "page.html",
+                requestedMime = "text/html",
+                responseMime = "text/html",
+                headBytes = loginHtml,
+                headLen = loginHtml.size,
+            )
+        )
+    }
+
+    @Test
+    fun phishingTextAnalysisHandlesLinklessProseSortsRisksFirstAndParsesSpaSignals() {
+        // Linkless SMS must not report a false "Malformed host" warning (UT-03)
+        assertTrue(
+            analyzeTextForPhishing(
+                "URGENT: Your card is temporarily locked. Call 1800-555-0199 immediately.",
+                threatFilter,
+            ).isEmpty()
+        )
+
+        // Multi-link chat message sorts High risk above Clean links (UT-11)
+        val mixed =
+            analyzeTextForPhishing(
+                "Read https://www.wikipedia.org/ first, then verify at https://paypal-login-verify.top/signin",
+                threatFilter,
+            )
+        assertEquals(2, mixed.size)
+        assertEquals(RiskLevel.High, mixed.first().level)
+        assertEquals("paypal-login-verify.top", mixed.first().host)
+        assertEquals(RiskLevel.Clean, mixed.last().level)
+
+        // Async SPA DOM MutationObserver title signal (UT-08)
+        assertEquals(
+            "password",
+            parseDomPhishingTitleSignal("[AdShield: Caution - password prompt] Sign in"),
+        )
+        assertEquals(
+            "payment",
+            parseDomPhishingTitleSignal("[AdShield: Caution - payment prompt] Checkout"),
+        )
+        assertNull(parseDomPhishingTitleSignal("Welcome to My Portal"))
+        assertNull(parseDomPhishingTitleSignal("[AdShield: Caution - arbitrary prompt]"))
+
+        // Default Threat Intelligence feed ON in v2.2.0 (UT-07)
+        assertTrue(mutablePreferencesOf().lists().contains("threat"))
+        assertFalse(mutablePreferencesOf(threats to false).lists().contains("threat"))
+    }
+
+    @Test
+    fun scannerDistinguishesOfficeDocsInMemoryDexAndPackageInstallerSideloads() {
+        assertTrue(isTrustedStoreInstaller("com.android.vending"))
+        assertTrue(isTrustedStoreInstaller("org.fdroid.fdroid"))
+        assertFalse(isTrustedStoreInstaller("com.google.android.packageinstaller"))
+        assertFalse(isTrustedStoreInstaller("com.android.packageinstaller"))
+        assertFalse(isTrustedStoreInstaller(null))
+
+        val dir = Files.createTempDirectory("adshield-ut09").toFile()
+        try {
+            val docx = File(dir, "Resume.docx")
+            ZipOutputStream(docx.outputStream()).use { zos ->
+                zos.putNextEntry(ZipEntry("[Content_Types].xml"))
+                zos.write("<Types/>".encodeToByteArray())
+                zos.closeEntry()
+                zos.putNextEntry(ZipEntry("word/document.xml"))
+                zos.write("<w:document>Hello</w:document>".encodeToByteArray())
+                zos.closeEntry()
+            }
+            val docxRep = scanFile(docx, "Resume.docx", threatFilter)
+            assertEquals("DOCUMENT (ZIP)", docxRep.detectedFormat)
+            assertEquals(RiskLevel.Clean, docxRep.level)
+
+            val normalApk = File(dir, "jetpack.apk")
+            ZipOutputStream(normalApk.outputStream()).use { zos ->
+                zos.putNextEntry(ZipEntry("AndroidManifest.xml"))
+                zos.write("manifest".encodeToByteArray())
+                zos.closeEntry()
+                zos.putNextEntry(ZipEntry("classes.dex"))
+                zos.write("dex\n035\u0000Ldalvik/system/DexClassLoader;\u0000".encodeToByteArray())
+                zos.closeEntry()
+            }
+            val normalApkRep = scanFile(normalApk, "jetpack.apk", threatFilter)
+            assertEquals("APK", normalApkRep.detectedFormat)
+            assertFalse(normalApkRep.findings.any { it.contains("InMemoryDexClassLoader") })
+
+            val dropperApk = File(dir, "dropper.apk")
+            ZipOutputStream(dropperApk.outputStream()).use { zos ->
+                zos.putNextEntry(ZipEntry("AndroidManifest.xml"))
+                zos.write("manifest".encodeToByteArray())
+                zos.closeEntry()
+                zos.putNextEntry(ZipEntry("classes.dex"))
+                zos.write("dex\n035\u0000Ldalvik/system/InMemoryDexClassLoader;\u0000".encodeToByteArray())
+                zos.closeEntry()
+            }
+            val dropperRep = scanFile(dropperApk, "dropper.apk", threatFilter)
+            assertTrue(dropperRep.findings.any { it.contains("InMemoryDexClassLoader") })
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

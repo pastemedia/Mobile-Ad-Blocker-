@@ -1,5 +1,6 @@
 package dev.adshield
 
+import android.app.DownloadManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -26,7 +27,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -35,6 +39,9 @@ import java.io.File
 import java.text.DateFormat
 import java.util.Date
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -61,21 +68,186 @@ private suspend fun loadLocalThreatFilter(context: Context, p: Preferences): Fil
             .getOrNull()
     }
 
+/**
+ * Keeps active and completed scan results alive across Security sub-tab and bottom-tab switches.
+ */
+internal object SecuritySessionStore {
+    private val _scanningApps = MutableStateFlow(false)
+    val scanningApps: StateFlow<Boolean> = _scanningApps
+
+    private val _appProgress = MutableStateFlow(0 to 0)
+    val appProgress: StateFlow<Pair<Int, Int>> = _appProgress
+
+    private val _appReports = MutableStateFlow<List<AppScanReport>?>(null)
+    val appReports: StateFlow<List<AppScanReport>?> = _appReports
+
+    private val _scanningFile = MutableStateFlow(false)
+    val scanningFile: StateFlow<Boolean> = _scanningFile
+
+    private val _lastFileReport = MutableStateFlow<FileScanReport?>(null)
+    val lastFileReport: StateFlow<FileScanReport?> = _lastFileReport
+
+    private val _fileScanError = MutableStateFlow<String?>(null)
+    val fileScanError: StateFlow<String?> = _fileScanError
+
+    private val _phishingInput = MutableStateFlow("")
+    val phishingInput: StateFlow<String> = _phishingInput
+
+    private val _phishingChecking = MutableStateFlow(false)
+    val phishingChecking: StateFlow<Boolean> = _phishingChecking
+
+    private val _phishingAssessments = MutableStateFlow<List<PhishingAssessment>>(emptyList())
+    val phishingAssessments: StateFlow<List<PhishingAssessment>> = _phishingAssessments
+
+    private val _phishingNoLinks = MutableStateFlow(false)
+    val phishingNoLinks: StateFlow<Boolean> = _phishingNoLinks
+
+    private val _scanningFolder = MutableStateFlow(false)
+    val scanningFolder: StateFlow<Boolean> = _scanningFolder
+
+    private val _folderScanResult = MutableStateFlow<FolderJunkScanResult?>(null)
+    val folderScanResult: StateFlow<FolderJunkScanResult?> = _folderScanResult
+
+    private val _selectedFolderUris = MutableStateFlow<Set<String>>(emptySet())
+    val selectedFolderUris: StateFlow<Set<String>> = _selectedFolderUris
+
+    fun startAppScan(context: Context) {
+        if (_scanningApps.value) return
+        val appCtx = context.applicationContext
+        _scanningApps.value = true
+        _appProgress.value = 0 to 0
+        appScope.launch {
+            try {
+                val res =
+                    scanInstalledApps(appCtx) { done, total ->
+                        _appProgress.value = done to total
+                    }
+                _appReports.value = res
+            } finally {
+                _scanningApps.value = false
+            }
+        }
+    }
+
+    fun startFileScan(context: Context, uri: Uri) {
+        if (_scanningFile.value) return
+        val appCtx = context.applicationContext
+        _scanningFile.value = true
+        _fileScanError.value = null
+        appScope.launch {
+            try {
+                val cr = appCtx.contentResolver
+                var name = "selected_file"
+                runCatching {
+                    cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cur ->
+                        if (cur.moveToFirst()) {
+                            val idx = cur.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                            if (idx >= 0 && !cur.isNull(idx)) {
+                                name = cur.getString(idx)
+                            }
+                        }
+                    }
+                }
+                val tmp = File.createTempFile("scan-", ".bin", appCtx.cacheDir)
+                try {
+                    openExternalContentStream(appCtx, uri).use { input ->
+                        tmp.outputStream().use { out -> input.copyBounded(out, 150_000_000) }
+                    }
+                    val p = appCtx.prefs.data.first()
+                    val tf = loadLocalThreatFilter(appCtx, p)
+                    _lastFileReport.value = scanFile(tmp, name, tf)
+                } finally {
+                    tmp.delete()
+                }
+            } catch (e: Exception) {
+                _lastFileReport.value = null
+                _fileScanError.value = describeTransferFailure(e)
+            } finally {
+                _scanningFile.value = false
+            }
+        }
+    }
+
+    fun dismissFileReport() {
+        _lastFileReport.value = null
+        _fileScanError.value = null
+    }
+
+    fun setPhishingInput(value: String) {
+        _phishingInput.value = value
+        if (value.isBlank()) {
+            _phishingAssessments.value = emptyList()
+            _phishingNoLinks.value = false
+        }
+    }
+
+    fun analyzePhishing(context: Context, raw: String) {
+        val trimmed = raw.trim()
+        _phishingInput.value = raw
+        if (trimmed.isEmpty()) {
+            _phishingAssessments.value = emptyList()
+            _phishingNoLinks.value = false
+            return
+        }
+        val appCtx = context.applicationContext
+        _phishingChecking.value = true
+        appScope.launch {
+            try {
+                val p = appCtx.prefs.data.first()
+                val tf = loadLocalThreatFilter(appCtx, p)
+                val results = analyzeTextForPhishing(trimmed, tf)
+                _phishingAssessments.value = results
+                _phishingNoLinks.value = results.isEmpty()
+            } finally {
+                _phishingChecking.value = false
+            }
+        }
+    }
+
+    fun startFolderJunkScan(context: Context, treeUri: Uri) {
+        if (_scanningFolder.value) return
+        val appCtx = context.applicationContext
+        _scanningFolder.value = true
+        appScope.launch {
+            try {
+                val res = scanFolderForSafeJunk(appCtx, treeUri)
+                _folderScanResult.value = res
+                _selectedFolderUris.value =
+                    res.items.filter { it.defaultSelected }.map { it.uri.toString() }.toSet()
+            } finally {
+                _scanningFolder.value = false
+            }
+        }
+    }
+
+    fun updateSelectedFolderUris(next: Set<String>) {
+        _selectedFolderUris.value = next
+    }
+
+    fun removeFolderJunkItems(removedUris: Set<String>) {
+        val current = _folderScanResult.value ?: return
+        _folderScanResult.value =
+            current.copy(items = current.items.filterNot { it.uri.toString() in removedUris })
+        _selectedFolderUris.value = _selectedFolderUris.value - removedUris
+    }
+}
+
 @Composable
 fun SecurityScreen(
     p: Preferences,
+    startVpn: () -> Unit = {},
     requestedSection: Int = -1,
     sharedQuery: String? = null,
     onConsumeRequest: () -> Unit = {},
 ) {
+    val c = LocalContext.current
     var section by rememberSaveable { mutableIntStateOf(0) }
-    var prefilledLink by rememberSaveable { mutableStateOf("") }
 
     LaunchedEffect(requestedSection, sharedQuery) {
         if (requestedSection in 0..3) {
             section = requestedSection
             if (!sharedQuery.isNullOrBlank()) {
-                prefilledLink = sharedQuery
+                SecuritySessionStore.analyzePhishing(c, sharedQuery)
             }
             onConsumeRequest()
         }
@@ -100,16 +272,39 @@ fun SecurityScreen(
         }
         when (section) {
             0 -> SandboxSection()
-            1 -> MalwareScannerSection(p)
-            2 ->
-                PhishingSection(
-                    p = p,
-                    externalQuery = prefilledLink,
-                    onClearExternal = { prefilledLink = "" },
-                )
+            1 -> MalwareScannerSection(p, startVpn)
+            2 -> PhishingSection(p)
             3 -> CleanupSection()
         }
     }
+}
+
+private fun openReleasedFileOrDownloads(context: Context, entry: SandboxEntry) {
+    val uriStr = entry.releasedUri
+    if (!uriStr.isNullOrBlank()) {
+        val parsed = runCatching { Uri.parse(uriStr) }.getOrNull()
+        if (parsed != null) {
+            val viewIntent =
+                Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(
+                        parsed,
+                        entry.mimeType.takeIf { it.isNotBlank() && it != "application/octet-stream" }
+                            ?: "*/*",
+                    )
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+            if (runCatching { context.startActivity(viewIntent) }.isSuccess) return
+        }
+    }
+    if (runCatching { context.startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS)) }.isSuccess) {
+        return
+    }
+    Toast.makeText(
+            context,
+            "Saved at ${entry.releasedPath ?: "Downloads/AdShield"}",
+            Toast.LENGTH_LONG,
+        )
+        .show()
 }
 
 @Composable
@@ -134,7 +329,8 @@ private fun SandboxSection() {
                             SandboxState.Verified -> "Scan clean • Ready to release"
                             SandboxState.Review -> "Review warnings before releasing"
                             SandboxState.Blocked -> "Threat detected • Quarantined!"
-                            else -> "Sandbox scan could not complete"
+                            else ->
+                                result.findings.firstOrNull() ?: "Sandbox scan could not complete"
                         }
                     Toast.makeText(c, msg, Toast.LENGTH_LONG).show()
                 }
@@ -217,7 +413,7 @@ private fun SandboxSection() {
             Panel {
                 Title("Download quarantine sandbox")
                 Hint(
-                    "Downloads from AdShield Browse and files shared or imported here stay isolated in private app storage. Each file is scanned for disguised executables, archive exploits, active scripts, and Threat-Intelligence domains before you release it to Downloads."
+                    "Downloads from AdShield Browse and files shared or imported here (including Google Drive) stay isolated in private app storage. Each file is scanned for disguised executables, archive exploits, active scripts, and Threat-Intelligence domains before you release it to Downloads."
                 )
                 Row(
                     Modifier.horizontalScroll(rememberScrollState()),
@@ -241,7 +437,7 @@ private fun SandboxSection() {
                     }
                     if (finishedCount > 0) {
                         TextButton({ SandboxStore.clearFinishedEntries(c) }) {
-                            Text("Clear released ($finishedCount)")
+                            Text("Clear history ($finishedCount)")
                         }
                     }
                 }
@@ -253,7 +449,7 @@ private fun SandboxSection() {
                 Panel {
                     Title("Sandbox is empty")
                     Hint(
-                        "Download any HTTPS file in AdShield Browse, share an attachment to AdShield, or tap 'Import & scan file' or 'Test EICAR' above."
+                        "Download any HTTPS file in AdShield Browse, share an attachment to AdShield from any app, or tap 'Import & scan file' or 'Test EICAR' above."
                     )
                 }
             }
@@ -278,10 +474,16 @@ private fun SandboxSection() {
                             SandboxState.Blocked -> "Threat blocked • Release locked"
                             SandboxState.Released ->
                                 "Released to ${entry.releasedPath ?: "Downloads"}"
-                            SandboxState.Failed -> "Rejected / download failed"
+                            SandboxState.Failed -> "Transfer failed"
                         }
                     Text(entry.originalName, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
-                    Text(statusLabel, color = badgeColor, fontWeight = FontWeight.Medium)
+                    Text(
+                        statusLabel,
+                        color = badgeColor,
+                        fontWeight = FontWeight.Medium,
+                        modifier =
+                            Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    )
                     Hint(
                         "${formatBytes(entry.sizeBytes)} • ${entry.detectedFormat} • ${entry.source} • " +
                             DateFormat.getTimeInstance(DateFormat.SHORT)
@@ -337,6 +539,23 @@ private fun SandboxSection() {
                             OutlinedButton({ pendingOverride = entry }) {
                                 Text("Review & release")
                             }
+                            OutlinedButton({
+                                savingCustomEntry = entry
+                                saveCustomLauncher.launch(sanitizeReleaseName(entry.originalName))
+                            }) {
+                                Text("Save as…")
+                            }
+                        } else if (entry.state == SandboxState.Released) {
+                            FilledTonalButton({ openReleasedFileOrDownloads(c, entry) }) {
+                                Text("Open file")
+                            }
+                            OutlinedButton({
+                                runCatching {
+                                    c.startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS))
+                                }
+                            }) {
+                                Text("Open Downloads")
+                            }
                         }
                         if (
                             entry.state != SandboxState.Downloading &&
@@ -358,60 +577,22 @@ private fun SandboxSection() {
 }
 
 @Composable
-private fun MalwareScannerSection(p: Preferences) {
+private fun MalwareScannerSection(p: Preferences, startVpn: () -> Unit) {
     val c = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var scanningApps by remember { mutableStateOf(false) }
-    var progress by remember { mutableStateOf(0 to 0) }
-    var appReports by remember { mutableStateOf<List<AppScanReport>?>(null) }
+    val vpnState by status.collectAsState()
+    val scanningApps by SecuritySessionStore.scanningApps.collectAsState()
+    val progress by SecuritySessionStore.appProgress.collectAsState()
+    val appReports by SecuritySessionStore.appReports.collectAsState()
     var showAllApps by rememberSaveable { mutableStateOf(false) }
 
-    var scanningFile by remember { mutableStateOf(false) }
-    var lastFileReport by remember { mutableStateOf<FileScanReport?>(null) }
+    val scanningFile by SecuritySessionStore.scanningFile.collectAsState()
+    val lastFileReport by SecuritySessionStore.lastFileReport.collectAsState()
+    val fileScanError by SecuritySessionStore.fileScanError.collectAsState()
 
     val filePicker =
         rememberLauncherForActivityResult(OpenDocument()) { uri ->
             if (uri != null) {
-                scanningFile = true
-                scope.launch {
-                    val report =
-                        withContext(Dispatchers.IO) {
-                            val cr = c.contentResolver
-                            var name = "selected_file"
-                            runCatching {
-                                cr.query(
-                                        uri,
-                                        arrayOf(OpenableColumns.DISPLAY_NAME),
-                                        null,
-                                        null,
-                                        null,
-                                    )
-                                    ?.use { cur ->
-                                        if (cur.moveToFirst()) {
-                                            val idx =
-                                                cur.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                                            if (idx >= 0 && !cur.isNull(idx)) {
-                                                name = cur.getString(idx)
-                                            }
-                                        }
-                                    }
-                            }
-                            val tmp = File.createTempFile("scan-", ".bin", c.cacheDir)
-                            try {
-                                openExternalContentStream(c, uri).use { input ->
-                                    tmp.outputStream().use { out ->
-                                        input.copyBounded(out, 150_000_000)
-                                    }
-                                }
-                                val tf = loadLocalThreatFilter(c, p)
-                                scanFile(tmp, name, tf)
-                            } finally {
-                                tmp.delete()
-                            }
-                        }
-                    lastFileReport = report
-                    scanningFile = false
-                }
+                SecuritySessionStore.startFileScan(c, uri)
             }
         }
 
@@ -427,27 +608,14 @@ private fun MalwareScannerSection(p: Preferences) {
             Panel {
                 Title("On-device malware & risk scanner")
                 Hint(
-                    "Audits installed apps for banking-overlay trojan permissions, stalkerware hidden-boot agents, namespace spoofing, and debug certificates, or inspects individual APK/PDF/archive files completely offline."
+                    "Audits installed apps for banking-overlay trojan permissions, stalkerware hidden-boot agents, namespace spoofing, and debug certificates, or inspects individual APK/PDF/archive files (including Google Drive files) completely offline."
                 )
                 Row(
                     Modifier.horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Button(
-                        {
-                            scanningApps = true
-                            progress = 0 to 0
-                            scope.launch {
-                                val res =
-                                    withContext(Dispatchers.IO) {
-                                        scanInstalledApps(c) { done, total ->
-                                            progress = done to total
-                                        }
-                                    }
-                                appReports = res
-                                scanningApps = false
-                            }
-                        },
+                        { SecuritySessionStore.startAppScan(c) },
                         enabled = !scanningApps,
                     ) {
                         Text(if (scanningApps) "Scanning apps…" else "Scan installed apps")
@@ -477,6 +645,26 @@ private fun MalwareScannerSection(p: Preferences) {
             }
         }
 
+        fileScanError?.let { errMsg ->
+            item {
+                Panel {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Title("File scan could not complete")
+                        TextButton({ SecuritySessionStore.dismissFileReport() }) { Text("Dismiss") }
+                    }
+                    Text(
+                        errMsg,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    )
+                }
+            }
+        }
+
         lastFileReport?.let { rep ->
             item {
                 Panel {
@@ -487,7 +675,7 @@ private fun MalwareScannerSection(p: Preferences) {
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Title("File scan: ${rep.fileName}")
-                        TextButton({ lastFileReport = null }) { Text("Dismiss") }
+                        TextButton({ SecuritySessionStore.dismissFileReport() }) { Text("Dismiss") }
                     }
                     Text(
                         when (rep.level) {
@@ -497,6 +685,7 @@ private fun MalwareScannerSection(p: Preferences) {
                         },
                         color = col,
                         fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                     )
                     Hint("${formatBytes(rep.sizeBytes)} • Format: ${rep.detectedFormat}")
                     Hint("SHA-256: ${rep.sha256}")
@@ -516,7 +705,12 @@ private fun MalwareScannerSection(p: Preferences) {
 
             item {
                 Panel {
-                    Title("App scan summary (${list.size} packages)")
+                    Text(
+                        "App scan summary (${list.size} packages)",
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    )
                     Row(Modifier.fillMaxWidth()) {
                         Column(Modifier.weight(1f)) {
                             Text(
@@ -559,6 +753,7 @@ private fun MalwareScannerSection(p: Preferences) {
             items(shown, key = { it.packageName }) { app ->
                 val col = riskColor(app.level)
                 val blocked = app.packageName in wifiSet && app.packageName in dataSet
+                val vpnActive = vpnState.running()
                 Panel {
                     Text(
                         "${app.label} (${app.versionName})",
@@ -588,6 +783,7 @@ private fun MalwareScannerSection(p: Preferences) {
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             FilledTonalButton({
+                                val willBlock = !blocked
                                 c.save {
                                     if (blocked) {
                                         it[noWifi] = it[noWifi].orEmpty() - app.packageName
@@ -597,11 +793,25 @@ private fun MalwareScannerSection(p: Preferences) {
                                         it[noData] = it[noData].orEmpty() + app.packageName
                                     }
                                 }
+                                if (willBlock && !vpnActive) {
+                                    Toast.makeText(
+                                            c,
+                                            "Firewall rule saved — tap 'Start VPN to enforce' to block traffic now.",
+                                            Toast.LENGTH_LONG,
+                                        )
+                                        .show()
+                                }
                             }) {
                                 Text(
-                                    if (blocked) "Firewall blocked • Undo"
-                                    else "Cut off network"
+                                    when {
+                                        blocked && vpnActive -> "Firewall blocked • Undo"
+                                        blocked -> "Rule saved (VPN off) • Undo"
+                                        else -> "Cut off network"
+                                    }
                                 )
+                            }
+                            if (blocked && !vpnActive) {
+                                Button(startVpn) { Text("Start VPN to enforce") }
                             }
                             OutlinedButton({
                                 runCatching {
@@ -624,37 +834,12 @@ private fun MalwareScannerSection(p: Preferences) {
 }
 
 @Composable
-private fun PhishingSection(
-    p: Preferences,
-    externalQuery: String,
-    onClearExternal: () -> Unit,
-) {
+private fun PhishingSection(p: Preferences) {
     val c = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var input by rememberSaveable { mutableStateOf("") }
-    var checking by remember { mutableStateOf(false) }
-    var assessments by remember { mutableStateOf<List<PhishingAssessment>>(emptyList()) }
-
-    suspend fun runAnalysis(raw: String) {
-        val trimmed = raw.trim()
-        if (trimmed.isEmpty()) {
-            assessments = emptyList()
-            return
-        }
-        checking = true
-        val tf = loadLocalThreatFilter(c, p)
-        val targets = extractUrls(trimmed).ifEmpty { listOf(trimmed) }
-        assessments = targets.map { assessPhishing(it, tf) }
-        checking = false
-    }
-
-    LaunchedEffect(externalQuery) {
-        if (externalQuery.isNotBlank()) {
-            input = externalQuery
-            onClearExternal()
-            runAnalysis(externalQuery)
-        }
-    }
+    val input by SecuritySessionStore.phishingInput.collectAsState()
+    val checking by SecuritySessionStore.phishingChecking.collectAsState()
+    val assessments by SecuritySessionStore.phishingAssessments.collectAsState()
+    val noLinksFound by SecuritySessionStore.phishingNoLinks.collectAsState()
 
     val deniedSet = p[denied].orEmpty()
 
@@ -666,18 +851,18 @@ private fun PhishingSection(
         item {
             Panel {
                 Title("Real-time phishing protection")
-                SwitchLine("Threat Intelligence DNS & web shield", p[threats] == true) { on ->
+                SwitchLine("Threat Intelligence DNS blocklist", p[threats] != false) { on ->
                     c.save { it[threats] = on }
                 }
                 Hint(
-                    "Blocks 125,000+ active phishing, scam, and malware domains across VPN DNS lookups, Browse, and file scans using HaGeZi Threat Intelligence."
+                    "Blocks 125,000+ active phishing, scam, and malware domains across system-wide VPN DNS lookups (HaGeZi Threat Intelligence). Browse and Sandbox always check Threat Intelligence when anti-phishing guard is active."
                 )
                 SwitchLine("Heuristic anti-phishing guard in Browse", p[phishingGuard] != false) {
                     on ->
                     c.save { it[phishingGuard] = on }
                 }
                 Hint(
-                    "Intercepts Punycode homograph lookalikes (xn--), brand-impersonating login domains, '@' credential tricks, raw-IP login traps, and suspicious password forms before credentials can be entered."
+                    "Intercepts Punycode homograph lookalikes (xn--), brand-impersonating login domains, '@' credential tricks, raw-IP login traps, and delayed SPA password forms before credentials can be entered."
                 )
             }
         }
@@ -686,20 +871,17 @@ private fun PhishingSection(
             Panel {
                 Title("Inspect suspicious link or message")
                 Hint(
-                    "Paste any link or SMS/chat message (or share text to AdShield from another app) to check for phishing without opening the page."
+                    "Paste any link or SMS/chat message (or share text to AdShield from another app) to check for phishing without opening the page. Multi-link messages show the riskiest links first."
                 )
                 OutlinedTextField(
                     value = input,
-                    onValueChange = { input = it },
+                    onValueChange = { SecuritySessionStore.setPhishingInput(it) },
                     modifier = Modifier.fillMaxWidth(),
                     label = { Text("https://… or suspicious message text") },
                     trailingIcon =
                         if (input.isNotEmpty()) {
                             {
-                                IconButton({
-                                    input = ""
-                                    assessments = emptyList()
-                                }) {
+                                IconButton({ SecuritySessionStore.setPhishingInput("") }) {
                                     Icon(Icons.Default.Clear, "Clear input")
                                 }
                             }
@@ -707,13 +889,24 @@ private fun PhishingSection(
                     maxLines = 4,
                 )
                 Button(
-                    onClick = { scope.launch { runAnalysis(input) } },
+                    onClick = { SecuritySessionStore.analyzePhishing(c, input) },
                     enabled = input.isNotBlank() && !checking,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(if (checking) "Analyzing…" else "Check for phishing")
                 }
                 if (checking) LinearProgressIndicator(Modifier.fillMaxWidth())
+            }
+        }
+
+        if (noLinksFound && !checking) {
+            item {
+                Panel {
+                    Title("No links or domains found")
+                    Hint(
+                        "No website address or URL was detected in that text. Still be cautious of urgent messages asking for OTP codes, callbacks, or remote-support apps."
+                    )
+                }
             }
         }
 
@@ -735,6 +928,7 @@ private fun PhishingSection(
                     },
                     color = col,
                     fontWeight = FontWeight.Medium,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                 )
                 if (res.reasons.isEmpty()) {
                     Hint("Checked against HaGeZi Threat Intelligence, IDN homograph detection, and brand-spoofing rules.")
@@ -772,9 +966,9 @@ private fun CleanupSection() {
     }
     var busyInternal by remember { mutableStateOf(false) }
 
-    var folderItems by remember { mutableStateOf<List<FolderJunkItem>?>(null) }
-    var selectedFolderUris by remember { mutableStateOf<Set<String>>(emptySet()) }
-    var scanningFolder by remember { mutableStateOf(false) }
+    val folderResult by SecuritySessionStore.folderScanResult.collectAsState()
+    val selectedFolderUris by SecuritySessionStore.selectedFolderUris.collectAsState()
+    val scanningFolder by SecuritySessionStore.scanningFolder.collectAsState()
 
     suspend fun refreshInternal() {
         categories = inspectAppCaches(c)
@@ -785,22 +979,15 @@ private fun CleanupSection() {
     val folderPicker =
         rememberLauncherForActivityResult(OpenDocumentTree()) { treeUri ->
             if (treeUri != null) {
-                scanningFolder = true
-                scope.launch {
-                    val items = scanFolderForSafeJunk(c, treeUri)
-                    folderItems = items
-                    selectedFolderUris =
-                        items
-                            .filter { it.defaultSelected }
-                            .map { it.uri.toString() }
-                            .toSet()
-                    scanningFolder = false
-                }
+                SecuritySessionStore.startFolderJunkScan(c, treeUri)
             }
         }
 
     val selectedInternalBytes =
         categories.filter { it.key in selectedKeys }.sumOf { it.bytes }
+    val prunesHistory = "temp_orphans" in selectedKeys
+    val canCleanInternal =
+        selectedKeys.isNotEmpty() && !busyInternal && (selectedInternalBytes > 0L || prunesHistory)
 
     LazyColumn(
         Modifier.fillMaxSize(),
@@ -852,19 +1039,22 @@ private fun CleanupSection() {
                                 val freed = cleanAppCaches(c, selectedKeys)
                                 refreshInternal()
                                 busyInternal = false
-                                Toast.makeText(
-                                        c,
-                                        "Cleaned ${formatBytes(freed)} safely",
-                                        Toast.LENGTH_LONG,
-                                    )
-                                    .show()
+                                val msg =
+                                    if (freed > 0L) "Cleaned ${formatBytes(freed)} safely"
+                                    else "Caches verified clean & expired logs pruned"
+                                Toast.makeText(c, msg, Toast.LENGTH_LONG).show()
                             }
                         },
-                        enabled = selectedKeys.isNotEmpty() && !busyInternal,
+                        enabled = canCleanInternal,
                     ) {
                         Text(
-                            if (busyInternal) "Cleaning…"
-                            else "Clean selected (${formatBytes(selectedInternalBytes)})"
+                            when {
+                                busyInternal -> "Cleaning…"
+                                selectedInternalBytes > 0L ->
+                                    "Clean selected (${formatBytes(selectedInternalBytes)})"
+                                prunesHistory -> "Prune expired logs"
+                                else -> "Caches clean (0 B)"
+                            }
                         )
                     }
                     OutlinedButton({
@@ -892,18 +1082,38 @@ private fun CleanupSection() {
                 }
                 if (scanningFolder) LinearProgressIndicator(Modifier.fillMaxWidth())
 
-                folderItems?.let { items ->
+                folderResult?.let { scan ->
+                    val items = scan.items
+                    if (scan.capReached) {
+                        Hint(
+                            "Scanned first ${scan.scannedCount} files (safety cap reached so large folders stay responsive)."
+                        )
+                    }
                     if (items.isEmpty()) {
                         Hint("No disposable temporary junk or partial stubs found in that folder.")
                     } else {
-                        val picked =
-                            items.filter { it.uri.toString() in selectedFolderUris }
+                        val allKeys = remember(items) { items.map { it.uri.toString() }.toSet() }
+                        val allSelected = selectedFolderUris.size == allKeys.size
+                        val picked = items.filter { it.uri.toString() in selectedFolderUris }
                         val pickedBytes = picked.sumOf { it.sizeBytes }
                         HorizontalDivider()
-                        Text(
-                            "Found ${items.size} disposable item(s)",
-                            fontWeight = FontWeight.SemiBold,
-                        )
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "Found ${items.size} disposable item(s)",
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            TextButton({
+                                SecuritySessionStore.updateSelectedFolderUris(
+                                    if (allSelected) emptySet() else allKeys
+                                )
+                            }) {
+                                Text(if (allSelected) "Clear selection" else "Select all")
+                            }
+                        }
                         for (item in items) {
                             val key = item.uri.toString()
                             val checked = key in selectedFolderUris
@@ -914,9 +1124,10 @@ private fun CleanupSection() {
                                         value = checked,
                                         role = Role.Checkbox,
                                         onValueChange = { on ->
-                                            selectedFolderUris =
+                                            val next =
                                                 if (on) selectedFolderUris + key
                                                 else selectedFolderUris - key
+                                            SecuritySessionStore.updateSelectedFolderUris(next)
                                         },
                                     )
                                     .padding(vertical = 4.dp),
@@ -932,14 +1143,10 @@ private fun CleanupSection() {
                         }
                         Button(
                             onClick = {
+                                val removedUris = picked.map { it.uri.toString() }.toSet()
                                 scope.launch {
-                                    val (deletedCount, freed) =
-                                        deleteSelectedFolderJunk(c, picked)
-                                    folderItems =
-                                        items.filterNot {
-                                            it.uri.toString() in selectedFolderUris
-                                        }
-                                    selectedFolderUris = emptySet()
+                                    val (deletedCount, freed) = deleteSelectedFolderJunk(c, picked)
+                                    SecuritySessionStore.removeFolderJunkItems(removedUris)
                                     Toast.makeText(
                                             c,
                                             "Removed $deletedCount item(s) (${formatBytes(freed)})",
